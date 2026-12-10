@@ -12,6 +12,7 @@ class PasteInputTests(unittest.TestCase):
         streamlit.text_area.return_value = (
             "Bid\t1.50%\r\n"
             "LV Mid\t\r\n"
+            "Basket_Type\tEqually_Weighted\r\n"
             "Currency\tUSD\r\n"
             "Size\t1,000,000\r\n"
             "Assets\tSX5E Index, SPX Index\r\n"
@@ -34,6 +35,12 @@ class PasteInputTests(unittest.TestCase):
         fields = mapping["trades"][0]["fields"]
         self.assertEqual(fields["Coupon p.a. (%)"], "12")
         self.assertEqual(fields["Size"], "1000000")
+        self.assertEqual(fields["Basket Type"], "Equally Weighted Basket")
+        self.assertIn(b"Equally Weighted Basket", downloads[1].kwargs["data"])
+        from email import policy
+        from email.parser import BytesParser
+        email = BytesParser(policy=policy.default).parsebytes(downloads[0].kwargs["data"])
+        self.assertIn("Equally Weighted Basket", email.get_body(preferencelist=("html",)).get_content())
         self.assertEqual(fields["Bloomberg Ticker 2"], "SPX")
         self.assertEqual(fields["Strike Date"], "20/11/2026")
         self.assertEqual(fields["Tenor (m)"], "60")

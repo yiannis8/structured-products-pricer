@@ -19,8 +19,7 @@ from trade_mapper import (
     map_trade,
 )
 
-MAREX = EMAIL_COLUMNS.copy()
-MAREX.remove("Strike Date")
+MAREX = [column for column in EMAIL_COLUMNS if column not in {"Strike Date", "Basket Type"}]
 MAREX.insert(MAREX.index("Reoffer / Upfront (%)"), "Capital Protected Level (%)")
 JS = [
     "Trade name", "Bid", "LV Mid", "Model Mid", "Barrier Shifts", "Hedge Costs",

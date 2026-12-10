@@ -19,6 +19,7 @@ EMAIL_COLUMNS = [
     "Rates Curve Index",
     "Issuer / Spread",
     "Currency",
+    "Basket Type",
     "Size",
     "Bloomberg Ticker 1",
     "Bloomberg Ticker 2",
@@ -48,6 +49,7 @@ ALIASES = {
     "direction": ["direction", "side"],
     "size": ["size", "notional", "amount"],
     "assets": ["assets", "underlyings", "basket", "underlying assets"],
+    "basket_type": ["basket type", "payoff basket type"],
     "maturity_date": ["maturity date", "maturity", "redemption date"],
     "currency": ["currency", "ccy"],
     "reference_date": ["reference date", "strike date", "initial valuation date"],
@@ -69,6 +71,20 @@ ALIASES = {
     "reoffer": ["reoffer / upfront (%)", "reoffer", "upfront", "upfront (%)", "bid"],
     "coupon_pa": ["coupon p.a. (%)", "coupon pa", "annual coupon", "coupon p.a."],
     "strike_forward": ["strike forward (bd)", "strike forward", "bd"],
+}
+
+# Basket Type values used by the pricer and their Agile email labels.
+BASKET_TYPES = {
+    "basket": "Equally Weighted Basket",
+    "equallyweighted": "Equally Weighted Basket",
+    "equallyweightedbasket": "Equally Weighted Basket",
+    "ew": "Equally Weighted Basket",
+    "ewbasket": "Equally Weighted Basket",
+    "worstof": "Worst Of",
+    "worstofbasket": "Worst Of",
+    "wo": "Worst Of",
+    "bestof": "Best Of",
+    "bo": "Best Of",
 }
 
 COUNTERPARTY_SUBJECT = {
@@ -227,10 +243,22 @@ def load_trade_file(
     ]
     labelled_rows = sum(1 for row in rows[1:] if row and _clean_value(row[0]))
 
-    # Matrix layout: blank top-left cell, trade IDs across row 1, fields down column A.
+    id_headers = {"trade id", "trade name", "id", "name", "reference id"}
+    source_labels = {_normalise_label(a) for aliases in ALIASES.values() for a in aliases}
+    headings = [_normalise_label(cell) for cell in first_row]
+    # A key/value line such as "Basket Type,Basket" also contains two known labels.
+    first_column_labels = {_normalise_label(row[0]) for row in rows[1:] if row}
+    if headings[0] in ALIASES["basket_type"]:
+        # In a row-oriented table, "Basket" can also be the first trade's value.
+        first_column_labels.discard("basket")
+    field_rows_follow = bool(first_column_labels & source_labels)
+    is_table = sum(h in source_labels or h in id_headers for h in headings) >= 2 and not field_rows_follow
+
+    # Matrix layout: blank or trade-name corner, one trade per following column.
     is_matrix = (
         max_columns > 2
-        and not first_cell
+        and (not first_cell or _normalise_label(first_cell) in id_headers)
+        and not is_table
         and sum(bool(value) for value in first_row_trade_ids) >= 2
         and labelled_rows >= max(2, (len(rows) - 1) // 2)
     )
@@ -255,7 +283,7 @@ def load_trade_file(
         1 for row in rows if len(row) >= 2 and _clean_value(row[0])
     )
     is_key_value = key_value_rows >= max(2, len(rows) // 2)
-    if is_key_value:
+    if not is_table and (is_key_value or (len(rows) == 1 and len(first_row) == 2)):
         source: dict[str, str] = {}
         trade_id = ""
         for row_index, row in enumerate(rows):
@@ -271,7 +299,6 @@ def load_trade_file(
     # Standard tabular layout: first row contains headers and each later row is a trade.
     headers = [_clean_value(value) for value in rows[0]]
     trades = []
-    trade_id_headers = {"trade id", "trade_id", "id", "name", "reference id"}
     for row_number, row in enumerate(rows[1:], start=1):
         source = {
             header: _clean_value(row[index] if index < len(row) else "")
@@ -282,7 +309,7 @@ def load_trade_file(
             continue
         trade_id = ""
         for header, value in source.items():
-            if _normalise_label(header) in trade_id_headers and value:
+            if _normalise_label(header) in id_headers and value:
                 trade_id = value
                 break
         trades.append((source, trade_id or f"Trade {row_number}"))
@@ -625,6 +652,17 @@ def map_trade(
         notes.append(coupon_note)
     upfront = "" if coupon_pa else _percentage_number(canonical.get("reoffer", ""))
 
+    basket = canonical.get("basket_type", "").strip()
+    basket_key = re.sub(r"[\s_\-/]+", "", basket.casefold())
+    if basket_key in BASKET_TYPES:
+        basket = BASKET_TYPES[basket_key]
+    elif basket_key in {"", "na", "none", "single"}:
+        basket = ""
+        if len(tickers) > 1:
+            notes.append("Basket Type is missing for this multi-asset trade. Confirm the basket type.")
+    elif basket_key != "mono":
+        notes.append(f"Unrecognised Basket Type '{basket}'. Confirm the source value before sending.")
+
     fields = {column: "" for column in EMAIL_COLUMNS}
     fields.update(
         {
@@ -633,6 +671,7 @@ def map_trade(
             "Rates Curve Index": canonical.get("swap_benchmark", ""),
             "Issuer / Spread": _percentage_number(canonical.get("swap_spread", "")),
             "Currency": canonical.get("currency", ""),
+            "Basket Type": basket,
             "Size": re.sub(r"[^0-9.-]", "", canonical.get("size", "")),
             "Reoffer / Upfront (%)": upfront,
             "Strike Date": strike_date.strftime("%d/%m/%Y") if strike_date else "",

@@ -72,6 +72,26 @@ class ExcelImportTests(unittest.TestCase):
         self.assertEqual([r.trade_id for r in results], ["Trade A", "Trade B"])
         self.assertEqual([r.fields["Reoffer / Upfront (%)"] for r in results], ["1.5", "2"])
 
+    def test_basket_type_in_row_tables_and_trade_matrices(self):
+        for raw in [
+            b'Trade name,Basket Type,Assets\nA,Worst-of,"SPX,SX5E"\nB,Basket,"UKX,SMI"',
+            b'Basket Type,Trade name,Assets\nWO,A,"SPX,SX5E"\nBasket,B,"UKX,SMI"',
+            b'Trade name,A,B\nPayoff Basket Type,WORST_OF,EW\nAssets,"SPX,SX5E","UKX,SMI"',
+        ]:
+            with self.subTest(raw=raw):
+                results = map_trades(load_trade_file(raw, "trades.csv"))
+                self.assertEqual([r.trade_id for r in results], ["A", "B"])
+                self.assertEqual([r.fields["Basket Type"] for r in results], ["Worst Of", "Equally Weighted Basket"])
+
+    def test_ambiguous_or_missing_basket_type_is_flagged(self):
+        for text, expected in [("", ""), ("Custom weighting", "Custom weighting")]:
+            raw = f'Basket Type,{text}\nAssets,"SPX,SX5E"'.encode()
+            result, = map_trades(load_trade_file(raw, "basket.csv"))
+            self.assertEqual(result.fields["Basket Type"], expected)
+            self.assertTrue(any("Basket Type" in note for note in result.review_notes))
+        result, = map_trades(load_trade_file(b'Basket Type,Basket\nAssets,"SPX,SX5E"', "basket.csv"))
+        self.assertEqual(result.fields["Basket Type"], "Equally Weighted Basket")
+
     def test_unformatted_and_literal_percent_values_are_not_scaled(self):
         for number_format in ("General", '0.00"%"', r"0.00\%"):
             with self.subTest(number_format=number_format):
