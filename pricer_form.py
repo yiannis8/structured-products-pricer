@@ -24,7 +24,7 @@ def trade_form(seed, prefix, *, pasted=False):
     def choice(host, field, label, options, default=None):
         initial = seed.get(field) or default
         index = options.index(initial) if initial in options else 0
-        if pasted and field == "Basket Type" and not initial:
+        if pasted and field in ("Basket Type", "Barrier Type", "Autocall (Yes/No)") and not initial:
             index = None
         selected = host.selectbox(label, options, index=index, key=f"{prefix}-{field}")
         terms[field] = selected or ""
@@ -55,7 +55,7 @@ def trade_form(seed, prefix, *, pasted=False):
 
     with st.container(border=True):
         a, b = st.columns([2, 1])
-        structure = choice(a, "Structure", "Structure", ["Autocallable & BRC", "BRC", "Autocallable"])
+        structure = choice(a, "Structure", "Structure", ["Autocallable & BRC", "BRC", "Autocallable", "FCN/ELN", "ELN/FCN"])
         wrapper = choice(b, "Format", "Format", ["Swap", "Option"])
         a, b, c = st.columns(3)
         ccy = choice(a, "Currency", "Currency", list(CALENDARS))
@@ -74,12 +74,14 @@ def trade_form(seed, prefix, *, pasted=False):
             choice(st, "Basket Type", "Basket", ["Worst-of", "Best-of", "Equally Weighted"])
         else:
             terms["Basket Type"] = "Mono"
+            if len(assets) == 1 and seed.get("Basket Type") not in ("", None, "Mono"):
+                st.caption(f"The source basket is {seed['Basket Type']}. With one underlying the Hedge Fund export uses Mono.")
 
     with st.container(border=True):
         a, b = st.columns(2)
-        number(a, "Tenor (m)", "Maturity (months)", 12, step=1, minimum=1)
-        freq = choice(b, "Frequency", "Observation frequency", list(FREQUENCIES.values()), "Quarterly")
-        months = frequency(freq)
+        tenor = number(a, "Tenor (m)", "Maturity (months)", 12, step=1, minimum=1)
+        freq = choice(b, "Frequency", "Observation frequency", [*FREQUENCIES.values(), "In Fine"], "Quarterly")
+        months = tenor if freq == "In Fine" else frequency(freq)
         a, b = st.columns(2)
         coupon = choice(a, "Coupon Type", "Coupon type", ["Conditional", "Fixed", "Guaranteed", "None"])
         modes = ["Reoffer", "Known terms"] if coupon == "None" else ["Reoffer", "Coupon", "Known terms"]
@@ -95,7 +97,7 @@ def trade_form(seed, prefix, *, pasted=False):
                 terms["Coupon p.a. (%)"] = "Solve"
             else:
                 rate = number(a, "Coupon p.a. (%)", "Coupon per annum (%)", step=0.25)
-                if rate is not None:
+                if rate is not None and months:
                     a.caption(f"{coupon_per_period(terms['Coupon p.a. (%)'], months)} per observation")
             if coupon == "Conditional":
                 number(b, "Coupon Trigger Level (%)", "Coupon trigger (%)", step=1.0)
@@ -103,24 +105,31 @@ def trade_form(seed, prefix, *, pasted=False):
                 terms["Coupon Step Down/Up (%)"] = b.text_input(
                     "Coupon barrier step or schedule (optional)", seed.get("Coupon Step Down/Up (%)", ""),
                     placeholder="-5 or 100/95/90", key=f"{prefix}-cpnstep")
+            elif pasted and seed.get("Memory"):
+                flag(b, "Memory", "Memory coupon")
         if mode == "Reoffer":
             choice(st, "Direction", "Direction", ["Marex receives", "Marex pays"])
         else:
             number(st, "Reoffer / Upfront (%)", "Signed reoffer / upfront (%)", step=0.05)
-        callable_trade = structure != "BRC"
-        terms["Autocall (Yes/No)"] = "Yes" if callable_trade else "No"
-        if callable_trade:
+        default_call = "Yes" if structure.startswith("Autocallable") else "No"
+        call = choice(st, "Autocall (Yes/No)", "Call provision", ["Yes", "Callable", "No"], None if pasted else default_call)
+        if call in ("Yes", "Callable"):
             a, b = st.columns(2)
             number(a, "First Observation in (m)", "First autocall (months)", months, step=1, minimum=1)
+        if call == "Yes" or (call == "Callable" and (seed.get("Autocall Trigger Level (%)") or seed.get("Autocall Step Down/Up (%)"))):
             number(b, "Autocall Trigger Level (%)", "Autocall trigger (%)", 100, step=1.0)
             a, b = st.columns(2)
             if a.checkbox("Step down / up", value=bool(seed.get("Autocall Step Down/Up (%)")), key=f"{prefix}-stepped"):
                 terms["Autocall Step Down/Up (%)"] = a.text_input(
                     "Autocall step or level schedule", seed.get("Autocall Step Down/Up (%)", ""),
                     placeholder="-5 or 100/95/90", key=f"{prefix}-autocall-step")
+        if call == "Yes":
             flag(b, "Autocall at maturity (Yes/No)", "Include autocall at maturity")
+            if b.checkbox("Override autocall observation interval", value=bool(seed.get("Autocall observation interval (m)")),
+                          key=f"{prefix}-custom-ko", help="By default autocalls follow the observation frequency."):
+                number(b, "Autocall observation interval (m)", "Months between autocalls", months, step=1, minimum=1)
 
-        if "BRC" in structure:
+        if structure != "Autocallable":
             a, b = st.columns(2)
             strike = number(a, "Strike Level (%)", "Put strike (%)", 100, minimum=0.0)
             lev = seed.get("Downside Leverage (%)", "")
@@ -132,8 +141,8 @@ def trade_form(seed, prefix, *, pasted=False):
                 terms["Downside Leverage (%)"] = plain(round(Decimal(10000) / Decimal(str(strike)), 8)) if leveraged and strike else "100"
                 if leveraged and strike:
                     a.caption(f"Downside leverage {terms['Downside Leverage (%)']}%")
-            barrier = choice(b, "Barrier Type", "Barrier type", ["European", "Continuous", "Daily", "None"])
-            if barrier != "None":
+            barrier = choice(b, "Barrier Type", "Barrier type", ["European", "Continuous", "American", "Daily", "Daily On Close", "None"])
+            if barrier and barrier != "None":
                 number(b, "Barrier Level", "Knock-in barrier (%)", step=1.0)
         else:
             terms["Barrier Type"] = "None"
@@ -144,9 +153,13 @@ def trade_form(seed, prefix, *, pasted=False):
         if wrapper == "Swap":
             benchmarks = {"USD": "SOFR", "EUR": "ESTR", "GBP": "SONIA", "CHF": "SARON",
                           "JPY": "TONA", "CAD": "CORRA", "AUD": "AONIA"}
-            terms["Rates Curve Index"] = a.text_input("Swap benchmark", seed.get("Rates Curve Index") or benchmarks[ccy],
+            terms["Rates Curve Index"] = a.text_input("Swap benchmark", seed.get("Rates Curve Index") or benchmarks.get(ccy, ""),
                                                      key=f"{prefix}-benchmark-{ccy}")
-            number(b, "Issuer / Spread", "Swap spread (basis points)", 0, step=0.5)
+            if seed.get("Issuer / Spread", "")[:1].isalpha():
+                terms["Issuer / Spread"] = b.text_input("Issuer name or swap spread (basis points)", seed["Issuer / Spread"],
+                                                        key=f"{prefix}-issuer-spread")
+            else:
+                number(b, "Issuer / Spread", "Swap spread (basis points)", 0, step=0.5)
         # A supplied issue date remains explicit. Otherwise the fixing and settlement
         # offset provide a visible, overridable convention without a second date entry.
         if b.checkbox("Specify issue date", value=bool(seed.get("Issue Date")), key=f"{prefix}-custom-issue"):

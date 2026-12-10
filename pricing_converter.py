@@ -34,14 +34,18 @@ EXTRA = [
     "Strike Date", "Direction", "Basket Type", "Trade name", "Issue Date",
     "Settlement Offset", "Swap payment frequency (m)", "Payment lag (business days)",
     "Swap Lookback", "Swap Observation Shift", "Swap Day Count Fraction",
-    "Schedule start date", "Autocall at maturity (Yes/No)", "Swap Pay Dates",
+    "Schedule start date", "Autocall at maturity (Yes/No)", "Swap Pay Dates", "Autocall observation interval (m)",
 ]
+SOURCE_INFO = ["Status", "Warnings", "Error Message", "Reference ID"]
+SOURCE_TERMS = ["Stretch (bd)", "Strike Forward (bd)", "Memory Autocall", "One Star Level",
+                "Final Observation Date", "Maturity Date", "Bloomberg Ticker 6"]
+PASTE_COLUMNS = MAREX + EXTRA + SOURCE_TERMS + SOURCE_INFO
 FUNDING_DEFAULTS = {"Settlement Offset": "5", "Payment lag (business days)": "5", "Swap Lookback": "5"}
-FREQUENCIES = {1: "Monthly", 3: "Quarterly", 6: "Semi Annually", 12: "Annually"}
+FREQUENCIES = {1: "Monthly", 2: "Bi Monthly", 3: "Quarterly", 6: "Semi Annually", 12: "Annually"}
 CALENDARS = {
     "USD": lambda: ql.UnitedStates(ql.UnitedStates.Settlement),
     "EUR": ql.TARGET, "GBP": ql.UnitedKingdom, "CHF": ql.Switzerland,
-    "JPY": ql.Japan, "CAD": ql.Canada, "AUD": ql.Australia,
+    "JPY": ql.Japan, "CAD": ql.Canada, "AUD": ql.Australia, "KRW": ql.SouthKorea,
 }
 RAW_ALIASES = {
     "size": "Size", "assets": "Assets", "maturity_date": "Maturity Date",
@@ -168,7 +172,7 @@ def integer(value, field, minimum=0):
 
 def frequency(value):
     token = re.sub(r"[\s_-]", "", value.lower())
-    for months, names in {1: ("monthly", "m"), 3: ("quarterly", "q"),
+    for months, names in {1: ("monthly", "m"), 2: ("bimonthly",), 3: ("quarterly", "q"),
                           6: ("semiannually", "semiannual", "halfyearly"),
                           12: ("annually", "annual", "yearly")}.items():
         if token in (*names, str(months), f"{months}m"):
@@ -218,6 +222,11 @@ def normalise_barrier_step(value, field):
     if value.casefold() in {"", "-", "\u2013", "\u2014", "na", "n/a", "none", "no"}:
         return ""
     if is_barrier_schedule(value):
+        # These Marex instructions have meaning beyond a sequence of percentages.
+        if "/" in value and any(s.lower() == "none" or "(" in s for s in value.split("/")):
+            if all(re.fullmatch(r"(?:none|\d+(?:\.\d+)?(?:\(L\d+(?:\.\d+)?\))?)", s, re.I)
+                   for s in value.split("/")):
+                return value
         return "/".join(plain(n) for n in barrier_levels(value, field))
     return plain(decimal_value(value, field))
 
@@ -226,6 +235,8 @@ def levels(trigger, step, count, field):
     step_schedule = is_barrier_schedule(step)
     raw = step if step_schedule else trigger
     if is_barrier_schedule(raw):
+        if "(" in raw or "none" in raw.casefold():
+            raise ValueError(f"{field} contains a qualified Marex observation. The Hedge Fund layout needs explicit observation dates and payoff terms.")
         numbers = barrier_levels(raw, field)
         if len(numbers) != count:
             raise ValueError(f"{field} has {len(numbers)} levels for {count} observations.")
@@ -242,6 +253,8 @@ def levels(trigger, step, count, field):
 
 
 def notional(value):
+    if re.fullmatch(r"\d+(?:\.\d+)?[eE]\+?\d{1,2}", value):
+        value = plain(Decimal(value))
     if not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", value) or Decimal(value.replace(",", "")) <= 0:
         raise ValueError("Enter a positive size, for example 1000000.")
     return value.replace(",", "")
@@ -262,46 +275,63 @@ def yes_no(value, field):
 
 
 def restore_missing_ticker_cells(headers, values):
-    """Recover only a missing ticker gap evidenced by the upfront, tenor and call flag."""
+    """Restore a collapsed trailing ticker only when the nearby values identify the gap."""
     labels = [field_label(k) for k in headers]
     gap = len(headers) - len(values)
     anchors = [field_label(k) for k in ("Reoffer / Upfront (%)", "Tenor (m)", "Autocall (Yes/No)")]
     if gap <= 0 or not all(k in labels for k in anchors):
         return values
     upfront, tenor, call = (labels.index(k) for k in anchors)
-    pos = upfront - gap
-    if (0 < pos < len(values) and upfront <= tenor < call
-            and all(k.startswith("bloomberg ticker ") for k in labels[pos:upfront])
-            and re.fullmatch(r"(?:[+-]\d+(?:\.\d+)?|\d*\.\d+)%?", values[pos])
-            and values[tenor - gap].isdigit() and values[call - gap].casefold() in ("yes", "no")
-            and (tenor >= len(values) or not values[tenor].isdigit())):
-        return values[:pos] + [""] * gap + values[pos:]
+    if all(i < len(values) for i in (upfront, tenor, call)) and (
+            values[tenor].isdigit() and values[call].casefold() in ("yes", "no", "callable")
+            and not any(re.fullmatch(r"[-+]?\d*\.\d+%?", v) for k, v in zip(labels, values)
+                        if k.startswith("bloomberg ticker "))):
+        return values
+    candidates = []
+    for pos in range(len(headers) - gap + 1):
+        if not all(re.fullmatch(r"bloomberg ticker [2-6]", k) for k in labels[pos:pos + gap]):
+            continue
+        candidate = values[:pos] + [""] * gap + values[pos:]
+        if (re.fullmatch(r"(?:[+-]\d+(?:\.\d+)?|\d*\.\d+)%?", candidate[upfront])
+                and candidate[tenor].isdigit() and candidate[call].casefold() in ("yes", "no", "callable")
+                and all(not candidate[i] or not re.fullmatch(r"[-+]?\d*\.\d+%?", candidate[i])
+                        for i,k in enumerate(labels) if k.startswith("bloomberg ticker "))
+                and not any(candidate[i] and k.startswith("bloomberg ticker ") and k > min(labels[pos:pos+gap])
+                            for i,k in enumerate(labels))):
+            candidates.append(candidate)
+    if len(candidates) == 1:
+        return candidates[0]
     return values
 
 
-def parse_marex_paste(text):
-    """Read an Excel clipboard range, including a headerless A:AB trade row."""
-    text = text.strip("\r\n")
+def marex_paste_records(text, *, workbook_row=True):
+    """Resolve source headings before converting any payoff values."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ").replace("\u202f", " ").lstrip("\n")
     if not text.strip():
         raise ValueError("Paste the structure from Excel first.")
     cells = None
-    if "\t" not in text and "\n" in text and field_label(text.splitlines()[0]) == "structure":
+    known = {field_label(k) for k in PASTE_COLUMNS}
+    if "\t" not in text and "\n" in text and field_label(text.splitlines()[0]) in known:
         # Some email tables copy as a run of headings followed by one value per line.
-        lines = [line.strip() for line in text.splitlines()]
-        known = {field_label(k) for k in MAREX + EXTRA}
+        lines = [line.strip() for line in text.split("\n")]
         split = next((i for i, line in enumerate(lines) if field_label(line) not in known), len(lines))
         headers, values = lines[:split], lines[split:]
-        values = restore_missing_ticker_cells(headers, values)
+        if len(values) > len(headers) and not any(values[len(headers):]):
+            values = values[:len(headers)]
+        if len(values) < len(headers):
+            values = restore_missing_ticker_cells(headers, values)
         if len(headers) != len(values):
             raise ValueError("The headings and values do not line up. Copy Excel cells with their empty cells included.")
         cells = [headers, values]
     elif "\t" in text:
-        cells = list(csv.reader(io.StringIO(text, newline=""), delimiter="\t"))
+        cells = [r for r in csv.reader(io.StringIO(text, newline=""), delimiter="\t") if any(v.strip() for v in r)]
         if len(cells) == 1:
+            if not workbook_row:
+                raise ValueError("Include the column headings with your trade, or enter values in the workbook example.")
             if len(cells[0]) != len(MAREX):
                 raise ValueError("For a row without headings, copy all 28 cells from A to AB, including blanks.")
             cells.insert(0, MAREX)
-        elif len(cells) == 2 and field_label(cells[0][0]) == "structure":
+        elif len(cells) == 2 and sum(field_label(k) in known for k in cells[0]) >= 2:
             headers, values = cells
             while headers and not headers[-1].strip():
                 headers.pop()
@@ -313,21 +343,38 @@ def parse_marex_paste(text):
         csv.writer(buf, delimiter="\t").writerows(cells)
         text = buf.getvalue()
     kind, records = read_input(text.encode(), "paste.tsv" if "\t" in text else "paste.csv")
-    if kind != "Marex" or len(records) != 1:
+    if kind != "Marex":
         raise ValueError("Paste one Marex structure from the Autocall Converter sheet.")
-    source = records[0]
-    supported = {field_label(k) for k in MAREX + EXTRA}
+    return records
+
+
+def parse_marex_paste(text):
+    records = marex_paste_records(text)
+    if len(records) != 1:
+        raise ValueError("Paste one Marex structure at a time.")
+    return marex_paste_record(records[0])
+
+
+def marex_paste_record(source):
+    supported = {field_label(k) for k in PASTE_COLUMNS}
     unknown = [k for k, v in source.items() if v and field_label(k) not in supported]
     if unknown:
         raise ValueError("Unrecognised populated columns: " + ", ".join(unknown))
-    row = project(source, MAREX + EXTRA)
-    require(row, "Structure", "Format", "Currency", "Frequency", "Coupon Type", "Barrier Type")
-    row["Frequency"] = FREQUENCIES[frequency(row["Frequency"])]
+    row = project(source, PASTE_COLUMNS)
+    require(row, "Structure", "Format", "Currency", "Frequency", "Coupon Type")
+    if row["Frequency"].casefold() == "in fine":
+        row["Frequency"] = "In Fine"
+    else:
+        row["Frequency"] = FREQUENCIES[frequency(row["Frequency"])]
+    if field_label(row["Barrier Type"]) == "daily on close":
+        row["Barrier Type"] = "Daily On Close"
+    if row["First Observation in (m)"].casefold() == "no delay":
+        row["First Observation in (m)"] = row["Tenor (m)"] if row["Frequency"] == "In Fine" else str(frequency(row["Frequency"]))
     for field, options in {
-        "Structure": ["Autocallable & BRC", "BRC", "Autocallable"],
+        "Structure": ["Autocallable & BRC", "BRC", "Autocallable", "FCN/ELN", "ELN/FCN"],
         "Currency": list(CALENDARS), "Format": ["Swap", "Option"],
         "Coupon Type": ["Conditional", "Fixed", "Guaranteed", "None"],
-        "Barrier Type": ["European", "Continuous", "Daily", "None"],
+        "Barrier Type": ["European", "Continuous", "Daily", "Daily On Close", "American", "None"],
         "Basket Type": ["Worst-of", "Equally Weighted", "Best-of", "Mono"],
         "Swap Observation Shift": ["With", "Without"], "Swap Day Count Fraction": ["ACT/360", "ACT/365"],
         "Direction": ["Marex receives", "Marex pays"],
@@ -339,15 +386,16 @@ def parse_marex_paste(text):
             row[field] = matches[field_label(row[field])]
     for field in ("Autocall (Yes/No)", "Memory", "Autocall at maturity (Yes/No)"):
         if row[field]:
+            if field == "Autocall (Yes/No)" and row[field].casefold() == "callable":
+                row[field] = "Callable"
+                continue
             row[field] = "Yes" if yes_no(row[field], field) else "No"
-    if row["Autocall (Yes/No)"] and (row["Autocall (Yes/No)"] == "Yes") != (row["Structure"] != "BRC"):
-        raise ValueError("The Structure and Autocall columns disagree.")
     if row["Size"]:
         row["Size"] = notional(row["Size"])
-    for field in ("Tenor (m)", "First Observation in (m)", "Swap payment frequency (m)",
+    for field in ("Tenor (m)", "First Observation in (m)", "Swap payment frequency (m)", "Autocall observation interval (m)",
                   "Settlement Offset", "Payment lag (business days)", "Swap Lookback"):
         if row[field]:
-            minimum = 1 if field in ("Tenor (m)", "First Observation in (m)", "Swap payment frequency (m)") else 0
+            minimum = 0 if field in FUNDING_DEFAULTS else 1
             row[field] = str(integer(row[field], field, minimum))
     for field in ("Strike Date", "Issue Date", "Schedule start date"):
         if row[field]:
@@ -359,6 +407,8 @@ def parse_marex_paste(text):
         if field == "Coupon p.a. (%)" and value.lower() == "solve":
             row[field] = "Solve"
         elif value:
+            if field == "Issuer / Spread" and re.fullmatch(r"[A-Za-z][A-Za-z0-9 &().,'-]*", value):
+                continue
             n = decimal_value(value, field)
             if field == "Issuer / Spread" and value.endswith("%"):
                 n *= 100
@@ -368,12 +418,14 @@ def parse_marex_paste(text):
     for field in ("Autocall Step Down/Up (%)", "Coupon Step Down/Up (%)"):
         row[field] = normalise_barrier_step(row[field], field)
     schedule = row["Autocall Step Down/Up (%)"]
-    period = frequency(row["Frequency"])
-    if (is_barrier_schedule(schedule) and row["Autocall (Yes/No)"] == "Yes"
-            and int(row["Tenor (m)"] or 0) == len(schedule.split("/")) * period
-            and row["First Observation in (m)"] in ("", str(period))
+    period = int(row["Tenor (m)"] or 0) if row["Frequency"] == "In Fine" else frequency(row["Frequency"])
+    ko_interval = int(row["Autocall observation interval (m)"] or period)
+    first = int(row["First Observation in (m)"] or ko_interval)
+    if (is_barrier_schedule(schedule) and "(" not in schedule and "none" not in schedule.casefold()
+            and row["Autocall (Yes/No)"] == "Yes"
+            and ko_interval > 0 and int(row["Tenor (m)"] or 0) == first + (len(schedule.split("/")) - 1) * ko_interval
             and row["Autocall at maturity (Yes/No)"] != "No"):
-        row["First Observation in (m)"] = str(period)
+        row["First Observation in (m)"] = str(first)
         row["Autocall at maturity (Yes/No)"] = "Yes"
     return row
 
@@ -383,7 +435,21 @@ def coupon_per_period(annual, months):
     return plain(round(rate * months / 12, 10)) + "%"
 
 
+def check_source_terms(row):
+    missing = []
+    for field in SOURCE_TERMS:
+        value = row.get(field, "").strip()
+        if not value or (field == "Memory Autocall" and value.lower() == "no"):
+            continue
+        if field in ("Stretch (bd)", "Strike Forward (bd)") and decimal_value(value, field) == 0:
+            continue
+        missing.append(f"{field} = {value}")
+    if missing:
+        raise ValueError("The export layout cannot carry these source terms: " + ", ".join(missing) + ".")
+
+
 def to_jane_street(row, spread_unit):
+    check_source_terms(row)
     r = project(row, MAREX + EXTRA)
     for field, value in FUNDING_DEFAULTS.items():
         if not r[field]:
@@ -398,7 +464,7 @@ def to_jane_street(row, spread_unit):
     tenor = integer(r["Tenor (m)"], "Tenor", 1)
     if tenor > 600:
         raise ValueError("The schedule preview supports up to 600 months.")
-    period = frequency(r["Frequency"])
+    period = tenor if r["Frequency"] == "In Fine" else frequency(r["Frequency"])
     anchor = day(r["Schedule start date"], "Schedule start date") if r["Schedule start date"] else start
 
     def observe(month):
@@ -407,6 +473,8 @@ def to_jane_street(row, spread_unit):
     end = observe(tenor)
     assets = [r[f"Bloomberg Ticker {i}"] for i in range(1, 6) if r[f"Bloomberg Ticker {i}"]]
     basket = r["Basket Type"] or ("Mono" if len(assets) == 1 else "")
+    if len(assets) == 1 and basket.lower() in ("worst-of", "best-of", "equally weighted"):
+        basket = "Mono"
     if basket.lower() not in ("mono", "worst-of", "best-of", "equally weighted") or ((basket.lower() == "mono") != (len(assets) == 1)):
         raise ValueError("Choose a basket type matching the number of assets (Mono, Worst-of, Best-of or Equally Weighted).")
     upfront = r["Reoffer / Upfront (%)"]
@@ -422,14 +490,25 @@ def to_jane_street(row, spread_unit):
                 "Basket Type": basket, "Currency": ccy, "Reference Date": date_text(start),
                 "Maturity Date": date_text(end), "Reference Level": "[" + ",".join(["'close'"] * len(assets)) + "]",
                 "Settlement Offset": str(integer(r["Settlement Offset"], "Settlement offset"))})
+    if r["Autocall (Yes/No)"] == "Callable":
+        raise ValueError("The Hedge Fund layout has no issuer-callable exercise field.")
     if yes_no(r["Autocall (Yes/No)"], "Autocall"):
         first = integer(r["First Observation in (m)"], "First observation", 1)
+        interval = integer(r["Autocall observation interval (m)"] or str(period), "Autocall observation interval", 1)
         include_final = yes_no(r["Autocall at maturity (Yes/No)"] or "No", "Autocall at maturity")
-        if include_final and (tenor - first) % period:
+        if include_final and (tenor - first) % interval:
             raise ValueError("Maturity falls outside the regular autocall schedule. Supply explicit pricer dates.")
-        obs = range(first, tenor + int(include_final), period)
+        obs = range(first, tenor + int(include_final), interval)
         if not obs:
             raise ValueError("First autocall observation falls outside the selected schedule.")
+        step = r["Autocall Step Down/Up (%)"]
+        if is_barrier_schedule(step) and "(" not in step and "none" not in step.casefold():
+            count = len(re.split(r"[/,]", step))
+            if count != len(obs) and count > 1 and tenor > first and (tenor - first) % (count - 1) == 0:
+                candidate = (tenor - first) // (count - 1)
+                raise ValueError(f"The schedule has {count} autocall levels for {len(obs)} observations. "
+                                 f"An interval of {candidate} months from month {first} through maturity fits these levels. "
+                                 "Confirm the interval and maturity call against the payoff.")
         out["KO Barrier"] = levels(r["Autocall Trigger Level (%)"], r["Autocall Step Down/Up (%)"], len(obs), "Autocall trigger")
         out["KO Dates"] = ", ".join(date_text(observe(m)) for m in obs)
     else:
@@ -461,7 +540,7 @@ def to_jane_street(row, spread_unit):
         out["Memory"] = "TRUE" if yes_no(r["Memory"] or ("No" if coupon != "conditional" else ""), "Memory") else "FALSE"
 
     barrier = r["Barrier Type"].lower()
-    if barrier not in ("none", "daily", "european", "continuous", "american"):
+    if barrier not in ("none", "daily", "daily on close", "european", "continuous", "american"):
         raise ValueError("Enter the KI monitoring convention or None.")
     if r["Capital Protected Level (%)"]:
         raise ValueError("Jane Street has no capital-protection field in this layout. Use agreed explicit payoff terms.")
@@ -504,6 +583,8 @@ def to_jane_street(row, spread_unit):
             lag = integer(r["Payment lag (business days)"], "Payment lag")
             payment_months = [*range(gap, tenor, gap), tenor]
             pay_dates = ", ".join(date_text(business_date(observe(m), cal, lag)) for m in payment_months)
+        if re.match(r"[A-Za-z]", r["Issuer / Spread"]):
+            raise ValueError("Enter a numeric swap spread in basis points for the Hedge Fund export. The paste supplies an issuer name.")
         spread = decimal_value(r["Issuer / Spread"], "Issuer / Spread")
         if spread_unit == "Basis points" and not r["Issuer / Spread"].endswith("%"):
             spread /= 100
@@ -682,7 +763,7 @@ def validate_marex(row):
     integer(row["Tenor (m)"], "Tenor", 1)
     if not re.fullmatch(r"[A-Za-z]{3}", row["Currency"]):
         raise ValueError("Enter a three-letter currency code.")
-    if row["Autocall (Yes/No)"]:
+    if row["Autocall (Yes/No)"] and row["Autocall (Yes/No)"] != "Callable":
         yes_no(row["Autocall (Yes/No)"], "Autocall")
     for field in ("Reoffer / Upfront (%)", "Capital Protected Level (%)", "Coupon p.a. (%)",
                   "Strike Level (%)", "Downside Leverage (%)", "Barrier Level"):

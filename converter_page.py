@@ -6,11 +6,12 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from openpyxl.utils import get_column_letter
 
 from pricer_form import trade_form
 from pricing_converter import (
-    CouponFrequencyRequired, EXTRA, FREQUENCIES, FUNDING_DEFAULTS, JS, MAREX, file_bytes, output_grid, pricer_to_js, pricer_to_marex,
-    is_barrier_schedule, normalise_barrier_step, parse_marex_paste, project, read_input, require, to_jane_street, validate_js, validate_marex,
+    CouponFrequencyRequired, PASTE_COLUMNS, SOURCE_INFO, FREQUENCIES, FUNDING_DEFAULTS, JS, MAREX, file_bytes, output_grid, pricer_to_js, pricer_to_marex,
+    check_source_terms, frequency, is_barrier_schedule, marex_paste_record, marex_paste_records, normalise_barrier_step, project, read_input, require, to_jane_street, validate_js, validate_marex,
 )
 
 
@@ -64,57 +65,71 @@ WORKBOOK_PASTE_EXAMPLE = "\t".join(MAREX) + "\n" + "\t".join([
 
 def grid_text(frame):
     populated = frame.loc[frame.ne("").any(axis=1)]
-    include_headers = len(populated) == 1 and list(frame.columns) != MAREX
-    return populated.to_csv(index=False, header=include_headers, sep="\t", lineterminator="\n").rstrip("\n")
+    last = populated.ne("").any(axis=0).to_numpy().nonzero()[0]
+    if not len(last):
+        return ""
+    return populated.iloc[:, :last[-1]+1].to_csv(index=False, header=False, sep="\t", lineterminator="\n").rstrip("\n")
 
 
-def apply_marex_table(text, *, update_grid=False):
+def apply_source_row(record):
     try:
-        seed = parse_marex_paste(text)
+        seed = marex_paste_record(record)
     except ValueError as error:
-        st.session_state.marex_paste_error = f"Table was not applied. {error}"
+        st.session_state.marex_paste_error = str(error)
         return
-    if update_grid:
-        columns = MAREX + [k for k in EXTRA if seed[k]]
-        base_row = [seed[c] for c in columns]
-        st.session_state.marex_grid_revision = st.session_state.get("marex_grid_revision", 0) + 1
-        st.session_state.marex_grid_row = base_row
-        st.session_state.marex_grid_columns = columns
-        text = grid_text(pd.DataFrame([base_row], columns=columns))
     st.session_state.marex_paste_seed = seed
-    st.session_state.marex_applied_row = text
     st.session_state.marex_paste_revision = st.session_state.get("marex_paste_revision", 0) + 1
     st.session_state.pop("marex_paste_error", None)
 
 
-def apply_copied_text():
-    apply_marex_table(st.session_state.marex_copy_text, update_grid=True)
+def apply_marex_table(text, *, replace_grid=False):
+    st.session_state.pop("marex_pending", None)
+    st.session_state.pop("marex_loaded_index", None)
+    try:
+        records = marex_paste_records(text, workbook_row=False)
+    except ValueError as error:
+        st.session_state.marex_paste_error = str(error)
+        return
+    if replace_grid:
+        frame = pd.DataFrame(records).fillna("")
+        st.session_state.marex_grid_cells = [frame.columns.tolist(), *frame.values.tolist()]
+        st.session_state.marex_grid_revision = st.session_state.get("marex_grid_revision", 0) + 1
+        text = grid_text(pd.DataFrame(st.session_state.marex_grid_cells))
+    st.session_state.marex_applied_row = text
+    st.session_state.pop("marex_paste_error", None)
+    if len(records) == 1:
+        apply_source_row(records[0])
+    else:
+        st.session_state.marex_pending = records
+        st.session_state.pop("marex_selected_row", None)
+
+
+def apply_selected_row():
+    apply_source_row(st.session_state.marex_pending[st.session_state.marex_selected_row])
+    if "marex_paste_error" not in st.session_state:
+        st.session_state.marex_loaded_index = st.session_state.marex_selected_row
 
 
 def reset_marex_table(example=False):
-    # A fresh editor key discards the previous cell deltas as well as its base row.
     st.session_state.marex_grid_revision = st.session_state.get("marex_grid_revision", 0) + 1
-    st.session_state.marex_grid_row = WORKBOOK_PASTE_EXAMPLE.splitlines()[1].split("\t") if example else [""] * len(MAREX)
-    st.session_state.marex_grid_columns = MAREX
+    for key in ("marex_grid_cells", "marex_paste_error", "marex_paste_seed", "marex_pending", "marex_applied_row"):
+        st.session_state.pop(key, None)
     st.session_state.marex_copy_text = ""
-    st.session_state.pop("marex_paste_error", None)
     if example:
-        apply_marex_table(WORKBOOK_PASTE_EXAMPLE.splitlines()[1])
-    else:
-        st.session_state.pop("marex_paste_seed", None)
-        st.session_state.pop("marex_applied_row", None)
+        apply_marex_table(WORKBOOK_PASTE_EXAMPLE, replace_grid=True)
 
 
 def marex_table():
     st.subheader("Marex structure")
-    st.caption("Click the first cell and paste one trade from Excel, with or without the headings. Edit any cell, then select Fill pricer.")
-    columns = st.session_state.get("marex_grid_columns", MAREX)
-    base_row = st.session_state.get("marex_grid_row", [""] * len(columns))
-    # Leave a second editable row so the copied Excel headings and trade both fit.
+    st.caption("Paste the headings and trade rows into the first cell in any column order. For a values-only workbook row, load the workbook example and replace the second row.")
+    cells = st.session_state.get("marex_grid_cells", [[], []])
+    width = max(len(PASTE_COLUMNS), max(map(len, cells)))
+    columns = [get_column_letter(i + 1) for i in range(width)]
     grid = st.data_editor(
-        pd.DataFrame([base_row, [""] * len(columns)], columns=columns), key=f"marex-grid-{st.session_state.get('marex_grid_revision', 0)}",
-        hide_index=True, width="stretch", height=132, num_rows="fixed",
-        column_config={c: st.column_config.TextColumn(c, width=max(115, 9 * len(c) + 32)) for c in columns},
+        pd.DataFrame([row + [""] * (width - len(row)) for row in cells], columns=columns),
+        key=f"marex-grid-{st.session_state.get('marex_grid_revision', 0)}",
+        hide_index=True, width="stretch", height=180, num_rows="dynamic",
+        column_config={c: st.column_config.TextColumn(c, width="medium") for c in columns},
     ).fillna("")
     text = grid_text(grid)
     with st.container(horizontal=True):
@@ -124,12 +139,25 @@ def marex_table():
         st.button("Clear table", on_click=reset_marex_table)
     with st.expander("Paste copied text"):
         st.text_area("Headings and trade values", key="marex_copy_text",
-                     help="Paste tab-separated Excel cells or the headings followed by one value per line.")
-        st.button("Fill from text", on_click=apply_copied_text)
+                     help="Paste a table with headings across the top, field/value pairs down the side, or a single trade with all headings followed by its values.")
+        st.button("Fill from text", on_click=lambda: apply_marex_table(st.session_state.marex_copy_text, replace_grid=True))
+    selection_pending = False
+    if pending := st.session_state.get("marex_pending"):
+        def row_label(i):
+            fields = ["Reference ID", "Structure", "Currency", "Tenor (m)", "Coupon Type"]
+            terms = project(pending[i], fields)
+            if terms["Tenor (m)"]:
+                terms["Tenor (m)"] += "m"
+            return " | ".join([f"Row {i+1}", *(v for v in terms.values() if v)])
+        selected = st.selectbox("Trade row to load", range(len(pending)), key="marex_selected_row", format_func=row_label)
+        selection_pending = selected != st.session_state.get("marex_loaded_index")
+        st.button("Load selected row", on_click=apply_selected_row)
     if error := st.session_state.get("marex_paste_error"):
-        st.error(error)
-    elif "marex_paste_seed" in st.session_state and text != st.session_state.marex_applied_row:
+        st.error(f"Table was not applied. {error}")
+    elif "marex_paste_seed" in st.session_state and text != st.session_state.get("marex_applied_row"):
         st.info("Select Fill pricer to apply your table edits.")
+    return bool(selection_pending or st.session_state.get("marex_paste_error")
+                or ("marex_paste_seed" in st.session_state and text != st.session_state.get("marex_applied_row")))
 
 
 def render_converter():
@@ -138,11 +166,17 @@ def render_converter():
     route = st.radio("Conversion", options, horizontal=True)
     target = "Jane Street" if route == options[0] else "Marex"
 
-    marex_table()
+    pending = marex_table()
     if "marex_paste_seed" in st.session_state:
         seed = st.session_state.marex_paste_seed
+        for key in SOURCE_INFO:
+            if seed.get(key):
+                st.text(f"{key}: {seed[key]}")
         st.caption("The pasted terms are loaded below. Edit any field before exporting.")
-        render_pricer_form([seed], f"marex-paste-{st.session_state.marex_paste_revision}", target, pasted=True)
+        render_pricer_form([seed], f"marex-paste-{st.session_state.marex_paste_revision}", target, pasted=True, pending=pending)
+        return
+
+    if pending:
         return
 
     with st.expander("Import a trade file"):
@@ -255,7 +289,7 @@ def render_converter():
     show_exports(edited, target, notes, identity)
 
 
-def render_pricer_form(seeds, identity, target, *, pasted=False):
+def render_pricer_form(seeds, identity, target, *, pasted=False, pending=False):
     rows = st.session_state.setdefault("manual_pricer_rows", {}).setdefault(identity, {})
     active = 0
     if len(seeds) > 1:
@@ -271,11 +305,14 @@ def render_pricer_form(seeds, identity, target, *, pasted=False):
     with st.container(width=900):
         rows[active] = trade_form(seeds[active], prefix[:-1], pasted=pasted)
     saved.update({k: v for k, v in st.session_state.items() if k.startswith(prefix)})
+    if pending:
+        return
     ready = []
     errors = []
     for i, seed in enumerate(seeds):
         row = rows.get(i, seed).copy()
         try:
+            check_source_terms(seed)
             for field in ("Autocall Step Down/Up (%)", "Coupon Step Down/Up (%)"):
                 row[field] = normalise_barrier_step(row.get(field, ""), field)
             if target == "Jane Street":
@@ -288,6 +325,10 @@ def render_pricer_form(seeds, identity, target, *, pasted=False):
                 validate_js(result)
             else:
                 result = project(row, MAREX)
+                if row.get("Autocall observation interval (m)"):
+                    standard = int(row["Tenor (m)"]) if row["Frequency"] == "In Fine" else frequency(row["Frequency"])
+                    if int(row["Autocall observation interval (m)"]) != standard:
+                        raise ValueError("The Marex layout has a single frequency field. A separate autocall interval requires explicit payoff terms.")
                 if result["Coupon Type"] and result["Coupon Type"] != "None" and not result["Coupon p.a. (%)"]:
                     raise ValueError("Enter the annual coupon or choose Coupon under Solve for.")
                 if result["Coupon p.a. (%)"] == "Solve":

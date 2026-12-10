@@ -6,7 +6,7 @@ from streamlit.testing.v1 import AppTest
 
 from converter_page import WORKBOOK_PASTE_EXAMPLE, example_trade
 from pricing_converter import (
-    JS, MAREX, file_bytes, output_grid, parse_marex_paste, pricer_to_js, pricer_to_marex, read_input,
+    JS, MAREX, check_source_terms, file_bytes, output_grid, parse_marex_paste, pricer_to_js, pricer_to_marex, read_input,
     to_jane_street, validate_js,
 )
 
@@ -268,13 +268,15 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(dict(at.dataframe[-1].value.values.tolist())["Coupons per observation"], "3%")
         self.assertEqual(len(at.get("download_button")), 2)
         grid_key = f"marex-grid-{at.session_state['marex_grid_revision']}"
-        self.assertEqual(list(at.dataframe[0].value.columns), MAREX)
-        self.assertEqual(at.dataframe[0].value.iloc[0]["Size"], "1000000")
-        at.session_state[grid_key] = {"edited_rows": {0: {"Format": "wrong"}}, "added_rows": [], "deleted_rows": []}
+        source = at.dataframe[0].value
+        self.assertEqual(source.iloc[0, :len(MAREX)].tolist(), MAREX)
+        size_col = source.columns[MAREX.index("Size")]
+        self.assertEqual(source.iloc[1][size_col], "1000000")
+        at.session_state[grid_key] = {"edited_rows": {1: {"B": "wrong"}}, "added_rows": [], "deleted_rows": []}
         widget(at.button, "Fill pricer").click().run()
         self.assertTrue(at.error)
         self.assertEqual(widget(at.number_input, "Autocall trigger (%)").value, 100)
-        at.session_state[grid_key] = {"edited_rows": {0: {"Size": "2000000"}}, "added_rows": [], "deleted_rows": []}
+        at.session_state[grid_key] = {"edited_rows": {1: {size_col: "2000000"}}, "added_rows": [], "deleted_rows": []}
         widget(at.button, "Fill pricer").click().run()
         self.assertEqual(widget(at.number_input, "Notional").value, 2000000)
         self.assertIsNone(widget(at.number_input, "Autocall trigger (%)").value)
@@ -341,13 +343,65 @@ class ConverterTests(unittest.TestCase):
         at = AppTest.from_file("app.py", default_timeout=30)
         at.query_params["tool"] = "pricer"
         at.run()
-        self.assertEqual(at.dataframe[0].value.shape, (2, 28))
-        copied = [dict(zip(MAREX, line.split("\t"))) for line in WORKBOOK_PASTE_EXAMPLE.splitlines()]
+        columns = at.dataframe[0].value.columns
+        self.assertGreaterEqual(len(columns), len(MAREX))
+        copied = [dict(zip(columns, reversed(line.split("\t")))) for line in WORKBOOK_PASTE_EXAMPLE.splitlines()]
         at.session_state["marex-grid-0"] = {"edited_rows": dict(enumerate(copied)), "added_rows": [], "deleted_rows": []}
         next(b for b in at.button if b.label == "Fill pricer").click().run()
         self.assertFalse(at.error)
         self.assertFalse(at.exception)
         self.assertEqual(at.multiselect[0].value, ["SSMI", "STOXX50E", "SPX"])
+
+    def test_reordered_swap_terms_and_distinct_exercise_provisions(self):
+        source = {**example_trade(), "Barrier Type": "Daily on Close", "Size": "2E+06",
+                  "Status": "Success", "Reference ID": "TEST", "Stretch (bd)": "0",
+                  "First Observation in (m)": "No Delay"}
+        pairs = list(reversed(source.items()))
+        across = "\n".join("\t".join(row) for row in zip(*pairs))
+        expected = parse_marex_paste(across)
+        self.assertEqual(parse_marex_paste("\n".join("\t".join(p) for p in pairs)), expected)
+        self.assertEqual(parse_marex_paste("\n".join([*dict(pairs), *dict(pairs).values()])), expected)
+        self.assertEqual(expected["First Observation in (m)"], "3")
+        self.assertEqual(expected["Size"], "2000000")
+        self.assertEqual(to_jane_street(expected, "Basis points")["KI Monitoring Type"], "Daily On Close")
+        special = {**expected, "Autocall (Yes/No)": "Callable"}
+        with self.assertRaisesRegex(ValueError, "issuer-callable"):
+            to_jane_street(special, "Basis points")
+        with self.assertRaisesRegex(ValueError, "numeric swap spread"):
+            to_jane_street({**expected, "Issuer / Spread": "Example Bank"}, "Basis points")
+        for field, value in (("Stretch (bd)", "5"), ("Memory Autocall", "Yes"), ("One Star Level", "90")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "source terms"):
+                check_source_terms({**expected, field: value})
+
+    def test_separate_autocall_interval_keeps_coupon_and_funding_dates(self):
+        terms = {**example_trade(), "Tenor (m)": "24", "Frequency": "Semi Annually", "First Observation in (m)": "4",
+                 "Autocall at maturity (Yes/No)": "Yes", "Autocall observation interval (m)": "4",
+                 "Autocall Step Down/Up (%)": "100/95/90/85/80/75"}
+        result = to_jane_street(terms, "Basis points")
+        self.assertEqual(len(result["KO Dates"].split(", ")), 6)
+        self.assertEqual(len(result["Coupon Dates"].split(", ")), 4)
+        self.assertEqual(len(result["Swap Pay Dates"].split(", ")), 4)
+
+    def test_selecting_a_swap_from_an_email_table_preserves_the_selected_issuer(self):
+        first = {**example_trade(), "Warnings": "Check fixing", "Reference ID": "Sample A"}
+        second = {**first, "Autocall (Yes/No)": "Callable", "Issuer / Spread": "Sample Bank", "Reference ID": "Sample B"}
+        columns = list(reversed(first))
+        text = "\n".join("\t".join(line) for line in (columns, [first[k] for k in columns], [second[k] for k in columns]))
+        at = AppTest.from_file("app.py", default_timeout=30)
+        at.query_params["tool"] = "pricer"
+        at.run()
+        at.text_area(key="marex_copy_text").set_value(text)
+        next(b for b in at.button if b.label == "Fill from text").click().run()
+        self.assertFalse(at.get("download_button"))
+        at.selectbox(key="marex_selected_row").select(1)
+        next(b for b in at.button if b.label == "Load selected row").click().run()
+        self.assertTrue(any("issuer-callable" in i.value for i in at.info))
+        next(r for r in at.radio if r.label == "Conversion").set_value("Pricer to Marex format").run()
+        self.assertFalse(at.exception)
+        marex = at.dataframe[-1].value.iloc[0]
+        self.assertEqual(marex["Issuer / Spread"], "Sample Bank")
+        self.assertEqual(marex["Autocall (Yes/No)"], "Callable")
+        self.assertEqual(len(at.get("download_button")), 2)
 
     def test_old_workspace_link_opens_pricer_and_marex_inputs_are_rejected(self):
         at = AppTest.from_file("app.py", default_timeout=25)
