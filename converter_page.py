@@ -10,7 +10,7 @@ import streamlit as st
 from pricer_form import trade_form
 from pricing_converter import (
     CouponFrequencyRequired, FREQUENCIES, FUNDING_DEFAULTS, JS, MAREX, file_bytes, output_grid, pricer_to_js, pricer_to_marex,
-    project, read_input, to_jane_street, validate_js, validate_marex,
+    parse_marex_paste, project, read_input, require, to_jane_street, validate_js, validate_marex,
 )
 
 
@@ -54,11 +54,53 @@ PRICER_GROUPS = [
 ]
 
 
+# A5:AB6 from the Autocall Converter worksheet. Empty cells are significant.
+WORKBOOK_PASTE_EXAMPLE = "\t".join(MAREX) + "\n" + "\t".join([
+    "Autocallable & BRC", "Swap", "SOFR", "12", "USD", "1000000",
+    "SSMI", "STOXX50E", "SPX", "", "", "", "-1.2", "18", "Yes", "QUARTERLY",
+    "3", "", "", "Conditional", "Yes", "80", "", "12", "80", "125", "European", "100",
+])
+
+
+def apply_marex_paste(example=False):
+    if example:
+        st.session_state.marex_clipboard = WORKBOOK_PASTE_EXAMPLE
+    try:
+        seed = parse_marex_paste(st.session_state.marex_clipboard)
+    except ValueError as error:
+        st.session_state.marex_paste_error = f"Paste was not applied. {error}"
+        return
+    st.session_state.marex_paste_seed = seed
+    st.session_state.marex_paste_revision = st.session_state.get("marex_paste_revision", 0) + 1
+    st.session_state.pop("marex_paste_error", None)
+
+
+def clear_marex_paste():
+    st.session_state.pop("marex_paste_seed", None)
+    st.session_state.pop("marex_paste_error", None)
+    st.session_state.marex_clipboard = ""
+
+
 def render_converter():
     st.title("Pricer")
     options = ["Pricer to Hedge Fund format", "Pricer to Marex format"]
     route = st.radio("Conversion", options, horizontal=True)
     target = "Jane Street" if route == options[0] else "Marex"
+
+    st.text_area("Paste a Marex structure", key="marex_clipboard", height=78,
+                 placeholder="Paste the headings and trade row from Excel, or just the 28 cells from A to AB.")
+    with st.container(horizontal=True):
+        st.button("Fill pricer", on_click=apply_marex_paste)
+        st.button("Use workbook example", on_click=apply_marex_paste, args=(True,))
+        if "marex_paste_seed" in st.session_state:
+            st.button("Clear pasted structure", on_click=clear_marex_paste)
+    if error := st.session_state.get("marex_paste_error"):
+        st.error(error)
+    if "marex_paste_seed" in st.session_state:
+        seed = st.session_state.marex_paste_seed
+        st.caption("The pasted terms are loaded below. Edit any field before exporting.")
+        render_pricer_form([seed], f"marex-paste-{st.session_state.marex_paste_revision}", target, pasted=True)
+        return
 
     with st.expander("Import a trade file"):
         uploaded = st.file_uploader("Upload a pricer file", type=["csv", "tsv", "xlsx", "xlsm"],
@@ -170,7 +212,7 @@ def render_converter():
     show_exports(edited, target, notes, identity)
 
 
-def render_pricer_form(seeds, identity, target):
+def render_pricer_form(seeds, identity, target, *, pasted=False):
     rows = st.session_state.setdefault("manual_pricer_rows", {}).setdefault(identity, {})
     active = 0
     if len(seeds) > 1:
@@ -184,7 +226,7 @@ def render_pricer_form(seeds, identity, target):
         if key not in st.session_state:
             st.session_state[key] = value
     with st.container(width=900):
-        rows[active] = trade_form(seeds[active], prefix[:-1])
+        rows[active] = trade_form(seeds[active], prefix[:-1], pasted=pasted)
     saved.update({k: v for k, v in st.session_state.items() if k.startswith(prefix)})
     ready = []
     errors = []
@@ -192,6 +234,11 @@ def render_pricer_form(seeds, identity, target):
         row = rows.get(i, seed)
         try:
             if target == "Jane Street":
+                if pasted:
+                    needed = ["Strike Date", "Basket Type"]
+                    if row["Autocall (Yes/No)"] == "Yes":
+                        needed.append("Autocall Trigger Level (%)")
+                    require(row, *needed)
                 result = to_jane_street(row, "Basis points")
                 validate_js(result)
             else:
@@ -203,7 +250,7 @@ def render_pricer_form(seeds, identity, target):
                 validate_marex(result)
             ready.append(result)
         except (ValueError, ArithmeticError, RuntimeError) as exc:
-            errors.append(f"Trade {i+1} ? {exc}")
+            errors.append(f"Trade {i+1}: {exc}")
     st.subheader("Export preview")
     if errors:
         for message in errors:

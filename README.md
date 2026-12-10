@@ -14,6 +14,10 @@ py -3.12 -m venv .venv
 
 Open the local URL printed by Streamlit. Under **Trade setup**, choose **Synthetic example** to try a complete trade. The **Underlyings** selector searches the bundled catalogue by name or Bloomberg ticker.
 
+## Paste a Marex structure
+
+Copy the headings and one trade from the Autocall Converter worksheet. Paste them at the top of Pricer and select **Fill pricer**. You can also copy a single row from A to AB, keeping all 28 cells. **Use workbook example** fills the form with the example from the worksheet. Complete any missing terms and review either export layout.
+
 ## Payment conventions
 
 The form derives coupons per observation from the annual coupon and observation frequency. Settlement offset, payment lag and swap lookback default to five business days. Swap payments follow the observation frequency unless you select a different frequency or enter explicit payment dates.

@@ -4,9 +4,9 @@ import unittest
 from openpyxl import Workbook, load_workbook
 from streamlit.testing.v1 import AppTest
 
-from converter_page import example_trade
+from converter_page import WORKBOOK_PASTE_EXAMPLE, example_trade
 from pricing_converter import (
-    JS, MAREX, file_bytes, output_grid, pricer_to_js, pricer_to_marex, read_input,
+    JS, MAREX, file_bytes, output_grid, parse_marex_paste, pricer_to_js, pricer_to_marex, read_input,
     to_jane_street, validate_js,
 )
 
@@ -224,6 +224,61 @@ class ConverterTests(unittest.TestCase):
         raw["Coupons per observation"] = "1%, 2%, 3%, 4%"
         fields, _ = pricer_to_js(raw, "Basis points")
         self.assertEqual(fields["Coupons per observation"], raw["Coupons per observation"])
+
+    def test_marex_clipboard_with_or_without_headings(self):
+        header, row = WORKBOOK_PASTE_EXAMPLE.splitlines()
+        expected = parse_marex_paste(WORKBOOK_PASTE_EXAMPLE)
+        self.assertEqual(parse_marex_paste(row), expected)
+        self.assertEqual(expected["Frequency"], "Quarterly")
+        self.assertEqual(expected["Autocall Trigger Level (%)"], "")
+        self.assertEqual(expected["Basket Type"], "")
+        formatted = row.replace("1000000", "1,000,000").replace("-1.2", "-1.2%")
+        self.assertEqual(parse_marex_paste(header + "\r\n" + formatted), expected)
+        with self.assertRaisesRegex(ValueError, "28 cells"):
+            parse_marex_paste(row.replace("\t\t", "\t", 1))
+        with self.assertRaisesRegex(ValueError, "one Marex structure"):
+            parse_marex_paste(WORKBOOK_PASTE_EXAMPLE + "\n" + row)
+        with self.assertRaisesRegex(ValueError, "Unsupported Format"):
+            parse_marex_paste(row.replace("Swap", "Unrecognised"))
+
+    def test_workbook_paste_fills_existing_form_and_keeps_edits(self):
+        from datetime import date
+        at = AppTest.from_file("app.py", default_timeout=30)
+        at.query_params["tool"] = "pricer"
+        at.run()
+        def widget(widgets, label):
+            return next(w for w in widgets if w.label == label)
+        widget(at.button, "Use workbook example").click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(at.multiselect[0].value, ["SSMI", "STOXX50E", "SPX"])
+        self.assertEqual(widget(at.number_input, "Coupon per annum (%)").value, 12)
+        self.assertIsNone(widget(at.number_input, "Autocall trigger (%)").value)
+        self.assertIsNone(widget(at.selectbox, "Basket").value)
+        self.assertFalse(at.get("download_button"))
+        widget(at.radio, "Conversion").set_value("Pricer to Marex format").run()
+        fields = at.dataframe[-1].value.iloc[0]
+        self.assertEqual(fields["Size"], "1000000")
+        self.assertEqual(fields["Downside Leverage (%)"], "125")
+        self.assertEqual(fields["Autocall Trigger Level (%)"], "")
+        self.assertEqual(fields["Reoffer / Upfront (%)"], "-1.2")
+        widget(at.radio, "Conversion").set_value("Pricer to Hedge Fund format").run()
+        widget(at.selectbox, "Basket").select("Worst-of")
+        widget(at.date_input, "Initial fixing date").set_value(date(2027, 1, 6))
+        widget(at.number_input, "Autocall trigger (%)").set_value(100.0).run()
+        self.assertEqual(dict(at.dataframe[-1].value.values.tolist())["Coupons per observation"], "3%")
+        self.assertEqual(len(at.get("download_button")), 2)
+        widget(at.text_area, "Paste a Marex structure").set_value("wrong").run()
+        widget(at.button, "Fill pricer").click().run()
+        self.assertTrue(at.error)
+        self.assertEqual(widget(at.number_input, "Autocall trigger (%)").value, 100)
+        second = WORKBOOK_PASTE_EXAMPLE.splitlines()[1].replace("1000000", "2000000")
+        widget(at.text_area, "Paste a Marex structure").set_value(second).run()
+        widget(at.button, "Fill pricer").click().run()
+        self.assertEqual(widget(at.number_input, "Notional").value, 2000000)
+        self.assertIsNone(widget(at.number_input, "Autocall trigger (%)").value)
+        widget(at.button, "Clear pasted structure").click().run()
+        self.assertFalse(at.exception)
+        self.assertIsNone(widget(at.number_input, "Notional").value)
 
     def test_old_workspace_link_opens_pricer_and_marex_inputs_are_rejected(self):
         at = AppTest.from_file("app.py", default_timeout=25)

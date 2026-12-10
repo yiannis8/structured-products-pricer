@@ -17,20 +17,24 @@ def underlying_labels():
         return {row["Ticker"]: f"{row['Ticker']} | {row['Name']}" for row in csv.DictReader(source)}
 
 
-def trade_form(seed, prefix):
+def trade_form(seed, prefix, *, pasted=False):
     """Enter economic terms once. Both export layouts consume the returned record."""
     terms = dict.fromkeys(MAREX + EXTRA, "")
 
     def choice(host, field, label, options, default=None):
         initial = seed.get(field) or default
         index = options.index(initial) if initial in options else 0
+        if pasted and field == "Basket Type" and not initial:
+            index = None
         selected = host.selectbox(label, options, index=index, key=f"{prefix}-{field}")
-        terms[field] = selected
+        terms[field] = selected or ""
         return selected
 
     def number(host, field, label, default=None, step=1.0, minimum=None):
         initial = seed.get(field)
         if initial in ("", None, "Solve"):
+            if pasted and field in MAREX:
+                default = None
             initial = FUNDING_DEFAULTS.get(field, default)
         cast = int if isinstance(step, int) else float
         value = host.number_input(label, value=cast(str(initial).replace(",", "")) if initial is not None else None,
@@ -115,11 +119,14 @@ def trade_form(seed, prefix):
             a, b = st.columns(2)
             strike = number(a, "Strike Level (%)", "Put strike (%)", 100, minimum=0.0)
             lev = seed.get("Downside Leverage (%)", "")
-            leveraged = a.checkbox("Reciprocal-strike leverage", value=bool(lev and decimal_value(lev, "Leverage") != 100),
-                                   key=f"{prefix}-leveraged")
-            terms["Downside Leverage (%)"] = plain(round(Decimal(10000) / Decimal(str(strike)), 8)) if leveraged and strike else "100"
-            if leveraged and strike:
-                a.caption(f"Downside leverage {terms['Downside Leverage (%)']}%")
+            if pasted:
+                number(a, "Downside Leverage (%)", "Downside leverage (%)", step=1.0)
+            else:
+                leveraged = a.checkbox("Reciprocal-strike leverage", value=bool(lev and decimal_value(lev, "Leverage") != 100),
+                                       key=f"{prefix}-leveraged")
+                terms["Downside Leverage (%)"] = plain(round(Decimal(10000) / Decimal(str(strike)), 8)) if leveraged and strike else "100"
+                if leveraged and strike:
+                    a.caption(f"Downside leverage {terms['Downside Leverage (%)']}%")
             barrier = choice(b, "Barrier Type", "Barrier type", ["European", "Continuous", "Daily", "None"])
             if barrier != "None":
                 number(b, "Barrier Level", "Knock-in barrier (%)", step=1.0)
@@ -168,6 +175,8 @@ def trade_form(seed, prefix):
             number(a, "Swap Lookback", "Lookback (business days)", step=1, minimum=0)
             choice(b, "Swap Observation Shift", "Observation shift", ["With", "Without"])
             choice(a, "Swap Day Count Fraction", "Day count", ["ACT/360", "ACT/365"], "ACT/365" if ccy == "GBP" else "ACT/360")
+        if pasted and seed.get("Capital Protected Level (%)"):
+            number(a, "Capital Protected Level (%)", "Capital protected level (%)", step=1.0)
         terms["Trade name"] = st.text_input("Trade name (optional)", seed.get("Trade name", ""), key=f"{prefix}-name")
         if coupon == "Conditional":
             terms["Coupon Step Down/Up (%)"] = st.text_input("Coupon barrier step or schedule (optional)",

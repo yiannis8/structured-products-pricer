@@ -240,6 +240,73 @@ def yes_no(value, field):
     raise ValueError(f"Choose Yes or No for {field}.")
 
 
+def parse_marex_paste(text):
+    """Read an Excel clipboard range, including a headerless A:AB trade row."""
+    text = text.strip("\r\n")
+    if not text.strip():
+        raise ValueError("Paste the structure from Excel first.")
+    if "\t" in text:
+        cells = list(csv.reader(io.StringIO(text, newline=""), delimiter="\t"))
+        if len(cells) == 1:
+            if len(cells[0]) != len(MAREX):
+                raise ValueError("For a row without headings, copy all 28 cells from A to AB, including blanks.")
+            text = "\t".join(MAREX) + "\n" + text
+    kind, records = read_input(text.encode(), "paste.tsv" if "\t" in text else "paste.csv")
+    if kind != "Marex" or len(records) != 1:
+        raise ValueError("Paste one Marex structure from the Autocall Converter sheet.")
+    source = records[0]
+    supported = {field_label(k) for k in MAREX + EXTRA}
+    unknown = [k for k, v in source.items() if v and field_label(k) not in supported]
+    if unknown:
+        raise ValueError("Unrecognised populated columns: " + ", ".join(unknown))
+    row = project(source, MAREX + EXTRA)
+    require(row, "Structure", "Format", "Currency", "Frequency", "Coupon Type", "Barrier Type")
+    row["Frequency"] = FREQUENCIES[frequency(row["Frequency"])]
+    for field, options in {
+        "Structure": ["Autocallable & BRC", "BRC", "Autocallable"],
+        "Currency": list(CALENDARS), "Format": ["Swap", "Option"],
+        "Coupon Type": ["Conditional", "Fixed", "Guaranteed", "None"],
+        "Barrier Type": ["European", "Continuous", "Daily", "None"],
+        "Basket Type": ["Worst-of", "Equally Weighted", "Best-of", "Mono"],
+        "Swap Observation Shift": ["With", "Without"], "Swap Day Count Fraction": ["ACT/360", "ACT/365"],
+        "Direction": ["Marex receives", "Marex pays"],
+    }.items():
+        if row[field]:
+            matches = {field_label(option): option for option in options}
+            if field_label(row[field]) not in matches:
+                raise ValueError(f"Unsupported {field}: {row[field]}.")
+            row[field] = matches[field_label(row[field])]
+    for field in ("Autocall (Yes/No)", "Memory", "Autocall at maturity (Yes/No)"):
+        if row[field]:
+            row[field] = "Yes" if yes_no(row[field], field) else "No"
+    if row["Autocall (Yes/No)"] and (row["Autocall (Yes/No)"] == "Yes") != (row["Structure"] != "BRC"):
+        raise ValueError("The Structure and Autocall columns disagree.")
+    if row["Size"]:
+        row["Size"] = notional(row["Size"])
+    for field in ("Tenor (m)", "First Observation in (m)", "Swap payment frequency (m)",
+                  "Settlement Offset", "Payment lag (business days)", "Swap Lookback"):
+        if row[field]:
+            minimum = 1 if field in ("Tenor (m)", "First Observation in (m)", "Swap payment frequency (m)") else 0
+            row[field] = str(integer(row[field], field, minimum))
+    for field in ("Strike Date", "Issue Date", "Schedule start date"):
+        if row[field]:
+            row[field] = day(row[field], field).isoformat()
+    for field in ("Coupon p.a. (%)", "Coupon Trigger Level (%)", "Autocall Trigger Level (%)",
+                  "Autocall Step Down/Up (%)", "Reoffer / Upfront (%)", "Barrier Level", "Strike Level (%)",
+                  "Downside Leverage (%)", "Capital Protected Level (%)", "Issuer / Spread"):
+        value = row[field]
+        if field == "Coupon p.a. (%)" and value.lower() == "solve":
+            row[field] = "Solve"
+        elif value:
+            n = decimal_value(value, field)
+            if field == "Issuer / Spread" and value.endswith("%"):
+                n *= 100
+            if field == "Strike Level (%)" and n < 0:
+                raise ValueError("Put strike must be positive.")
+            row[field] = plain(n)
+    return row
+
+
 def coupon_per_period(annual, months):
     rate = decimal_value(annual, "Coupon p.a.")
     return plain(round(rate * months / 12, 10)) + "%"
