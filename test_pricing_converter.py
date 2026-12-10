@@ -267,18 +267,32 @@ class ConverterTests(unittest.TestCase):
         widget(at.number_input, "Autocall trigger (%)").set_value(100.0).run()
         self.assertEqual(dict(at.dataframe[-1].value.values.tolist())["Coupons per observation"], "3%")
         self.assertEqual(len(at.get("download_button")), 2)
-        widget(at.text_area, "Paste a Marex structure").set_value("wrong").run()
+        grid_key = f"marex-grid-{at.session_state['marex_grid_revision']}"
+        self.assertEqual(list(at.dataframe[0].value.columns), MAREX)
+        self.assertEqual(at.dataframe[0].value.iloc[0]["Size"], "1000000")
+        at.session_state[grid_key] = {"edited_rows": {0: {"Format": "wrong"}}, "added_rows": [], "deleted_rows": []}
         widget(at.button, "Fill pricer").click().run()
         self.assertTrue(at.error)
         self.assertEqual(widget(at.number_input, "Autocall trigger (%)").value, 100)
-        second = WORKBOOK_PASTE_EXAMPLE.splitlines()[1].replace("1000000", "2000000")
-        widget(at.text_area, "Paste a Marex structure").set_value(second).run()
+        at.session_state[grid_key] = {"edited_rows": {0: {"Size": "2000000"}}, "added_rows": [], "deleted_rows": []}
         widget(at.button, "Fill pricer").click().run()
         self.assertEqual(widget(at.number_input, "Notional").value, 2000000)
         self.assertIsNone(widget(at.number_input, "Autocall trigger (%)").value)
-        widget(at.button, "Clear pasted structure").click().run()
+        widget(at.button, "Clear table").click().run()
         self.assertFalse(at.exception)
         self.assertIsNone(widget(at.number_input, "Notional").value)
+
+    def test_workbook_heading_and_trade_fit_in_grid_paste(self):
+        at = AppTest.from_file("app.py", default_timeout=30)
+        at.query_params["tool"] = "pricer"
+        at.run()
+        self.assertEqual(at.dataframe[0].value.shape, (2, 28))
+        copied = [dict(zip(MAREX, line.split("\t"))) for line in WORKBOOK_PASTE_EXAMPLE.splitlines()]
+        at.session_state["marex-grid-0"] = {"edited_rows": dict(enumerate(copied)), "added_rows": [], "deleted_rows": []}
+        next(b for b in at.button if b.label == "Fill pricer").click().run()
+        self.assertFalse(at.error)
+        self.assertFalse(at.exception)
+        self.assertEqual(at.multiselect[0].value, ["SSMI", "STOXX50E", "SPX"])
 
     def test_old_workspace_link_opens_pricer_and_marex_inputs_are_rejected(self):
         at = AppTest.from_file("app.py", default_timeout=25)

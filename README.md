@@ -16,7 +16,7 @@ Open the local URL printed by Streamlit. Under **Trade setup**, choose **Synthet
 
 ## Paste a Marex structure
 
-Copy the headings and one trade from the Autocall Converter worksheet. Paste them at the top of Pricer and select **Fill pricer**. You can also copy a single row from A to AB, keeping all 28 cells. **Use workbook example** fills the form with the example from the worksheet. Complete any missing terms and review either export layout.
+Copy the headings and one trade from the Autocall Converter worksheet. Click the first cell in the **Marex structure** table at the top of Pricer, paste the cells, edit any values, and select **Fill pricer**. You can also copy a single row from A to AB, keeping all 28 cells. **Use workbook example** fills the form with the example from the worksheet. Complete any missing terms and review either export layout.
 
 ## Payment conventions
 

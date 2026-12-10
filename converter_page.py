@@ -62,23 +62,51 @@ WORKBOOK_PASTE_EXAMPLE = "\t".join(MAREX) + "\n" + "\t".join([
 ])
 
 
-def apply_marex_paste(example=False):
-    if example:
-        st.session_state.marex_clipboard = WORKBOOK_PASTE_EXAMPLE
+def apply_marex_table(text):
     try:
-        seed = parse_marex_paste(st.session_state.marex_clipboard)
+        seed = parse_marex_paste(text)
     except ValueError as error:
-        st.session_state.marex_paste_error = f"Paste was not applied. {error}"
+        st.session_state.marex_paste_error = f"Table was not applied. {error}"
         return
     st.session_state.marex_paste_seed = seed
+    st.session_state.marex_applied_row = text
     st.session_state.marex_paste_revision = st.session_state.get("marex_paste_revision", 0) + 1
     st.session_state.pop("marex_paste_error", None)
 
 
-def clear_marex_paste():
-    st.session_state.pop("marex_paste_seed", None)
+def reset_marex_table(example=False):
+    # A fresh editor key discards the previous cell deltas as well as its base row.
+    st.session_state.marex_grid_revision = st.session_state.get("marex_grid_revision", 0) + 1
+    st.session_state.marex_grid_example = example
     st.session_state.pop("marex_paste_error", None)
-    st.session_state.marex_clipboard = ""
+    if example:
+        apply_marex_table(WORKBOOK_PASTE_EXAMPLE.splitlines()[1])
+    else:
+        st.session_state.pop("marex_paste_seed", None)
+        st.session_state.pop("marex_applied_row", None)
+
+
+def marex_table():
+    st.subheader("Marex structure")
+    st.caption("Click the first cell and paste one trade from Excel, with or without the headings. Edit any cell, then select Fill pricer.")
+    base_row = WORKBOOK_PASTE_EXAMPLE.splitlines()[1].split("\t") if st.session_state.get("marex_grid_example") else [""] * len(MAREX)
+    # Leave a second editable row so the copied Excel headings and trade both fit.
+    grid = st.data_editor(
+        pd.DataFrame([base_row, [""] * len(MAREX)], columns=MAREX), key=f"marex-grid-{st.session_state.get('marex_grid_revision', 0)}",
+        hide_index=True, width="stretch", height=132, num_rows="fixed",
+        column_config={c: st.column_config.TextColumn(c, width=max(115, 9 * len(c) + 32)) for c in MAREX},
+    ).fillna("")
+    populated = grid.loc[grid.ne("").any(axis=1)]
+    text = populated.to_csv(index=False, header=False, sep="\t", lineterminator="\n").rstrip("\n")
+    with st.container(horizontal=True):
+        if st.button("Fill pricer"):
+            apply_marex_table(text)
+        st.button("Use workbook example", on_click=reset_marex_table, args=(True,))
+        st.button("Clear table", on_click=reset_marex_table)
+    if error := st.session_state.get("marex_paste_error"):
+        st.error(error)
+    elif "marex_paste_seed" in st.session_state and text != st.session_state.marex_applied_row:
+        st.info("Select Fill pricer to apply your table edits.")
 
 
 def render_converter():
@@ -87,15 +115,7 @@ def render_converter():
     route = st.radio("Conversion", options, horizontal=True)
     target = "Jane Street" if route == options[0] else "Marex"
 
-    st.text_area("Paste a Marex structure", key="marex_clipboard", height=78,
-                 placeholder="Paste the headings and trade row from Excel, or just the 28 cells from A to AB.")
-    with st.container(horizontal=True):
-        st.button("Fill pricer", on_click=apply_marex_paste)
-        st.button("Use workbook example", on_click=apply_marex_paste, args=(True,))
-        if "marex_paste_seed" in st.session_state:
-            st.button("Clear pasted structure", on_click=clear_marex_paste)
-    if error := st.session_state.get("marex_paste_error"):
-        st.error(error)
+    marex_table()
     if "marex_paste_seed" in st.session_state:
         seed = st.session_state.marex_paste_seed
         st.caption("The pasted terms are loaded below. Edit any field before exporting.")
