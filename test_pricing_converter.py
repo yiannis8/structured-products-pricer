@@ -1,0 +1,244 @@
+import io
+import unittest
+
+from openpyxl import Workbook, load_workbook
+from streamlit.testing.v1 import AppTest
+
+from converter_page import example_trade
+from pricing_converter import (
+    JS, MAREX, file_bytes, output_grid, pricer_to_js, pricer_to_marex, read_input,
+    to_jane_street, validate_js,
+)
+
+
+class ConverterTests(unittest.TestCase):
+    def build(self, **overrides):
+        return to_jane_street({**example_trade(), **overrides}, "Basis points")
+
+    def test_units_schedules_and_spread(self):
+        r = self.build(**{"Coupon p.a. (%)": "0.5%", "Autocall Step Down/Up (%)": "-0.5"})
+        self.assertEqual(r["Coupons per observation"], "0.125%")
+        self.assertEqual(r["KO Barrier"], "100%, 99.5%")
+        self.assertEqual(r["Swap Spread"], "0.15%")
+        self.assertEqual(r["Direction"], "Marex receives")
+        self.assertEqual(r["KO Dates"], "06-Jul-27, 06-Oct-27")
+        self.assertTrue(r["Coupon Dates"].endswith(r["Maturity Date"]))
+        validate_js(r)
+
+    def test_business_day_lag_and_holiday_end_of_month(self):
+        r = self.build(**{"Strike Date": "2027-02-28", "Tenor (m)": "6",
+                          "First Observation in (m)": "3", "Swap payment frequency (m)": "6",
+                          "Payment lag (business days)": "2"})
+        self.assertEqual(r["Reference Date"], "26-Feb-27")
+        self.assertEqual(r["Swap Pay Dates"], "30-Aug-27")
+        holiday = self.build(**{"Strike Date": "2027-07-05"})
+        self.assertEqual(holiday["Reference Date"], "06-Jul-27")
+
+    def test_inconsistent_and_unrepresentable_terms(self):
+        for overrides in [
+            {"Autocall (Yes/No)": "No"}, {"Autocall Step Down/Up (%)": "100/99/98"},
+            {"Downside Leverage (%)": "130"}, {"Capital Protected Level (%)": "90"},
+            {"Coupon p.a. (%)": "bad"}, {"Currency": "ZZZ"}, {"Issue Date": ""},
+        ]:
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.build(**overrides)
+
+    def test_noncallable_option(self):
+        r = self.build(**{"Format": "Option", "Rates Curve Index": "", "Issuer / Spread": "",
+                          "Structure": "BRC", "Autocall (Yes/No)": "No", "First Observation in (m)": "",
+                          "Autocall Trigger Level (%)": "", "Autocall Step Down/Up (%)": ""})
+        self.assertEqual(r["KO Barrier"], "NA")
+        self.assertFalse(r["KO Dates"])
+        self.assertFalse(r["Swap Pay Dates"])
+        validate_js(r)
+
+    def test_quote_request_can_have_unsolved_coupon(self):
+        self.assertEqual(self.build(**{"Coupon p.a. (%)": "Solve"})["Coupons per observation"], "NA")
+
+    def test_both_downloads_reimport_two_trades_with_dates_and_typed_numbers(self):
+        r = self.build()
+        s = self.build(**{"Trade name": "Second trade", "Coupon p.a. (%)": "0.5"})
+        grid = output_grid([r, s], "Jane Street")
+        self.assertEqual([line[0] for line in grid], JS)
+        csv_out, excel_out = file_bytes(grid, "Jane Street")
+        for data, suffix in ((csv_out, ".csv"), (excel_out, ".xlsx")):
+            kind, records = read_input(data, "trades" + suffix)
+            self.assertEqual(kind, "Pricer")
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[0]["KO Dates"], r["KO Dates"])
+            self.assertEqual(records[1]["Coupons per observation"], "0.125%")
+            self.assertEqual(records[1]["Trade name"], "Second trade")
+        book = load_workbook(io.BytesIO(excel_out))
+        self.assertEqual(book.active["B9"].value, 1000000)
+        self.assertEqual(book.active["B24"].value, 0.02)
+        book.close()
+
+    def test_marex_template_with_hidden_sheet_and_preamble(self):
+        book = Workbook()
+        book.active.sheet_state = "veryHidden"
+        ws = book.create_sheet("Autocall Converter")
+        ws.append(["", "", "Convert"])
+        ws.append(MAREX)
+        ws.append([example_trade().get(k) for k in MAREX])
+        buf = io.BytesIO()
+        book.save(buf)
+        kind, records = read_input(buf.getvalue(), "source.xlsm")
+        self.assertEqual(kind, "Marex")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["Reoffer / Upfront (%)"], "-0.5")
+
+    def test_pricer_to_marex_preserves_bid_alongside_coupon(self):
+        raw = self.build()
+        raw["Bid"] = "-0.25%"
+        fields, notes = pricer_to_marex(raw, "Basis points")
+        self.assertEqual(fields["Coupon p.a. (%)"], "8")
+        self.assertEqual(fields["Reoffer / Upfront (%)"], "-0.25")
+        self.assertEqual(fields["Issuer / Spread"], "15")
+        self.assertEqual(fields["Downside Leverage (%)"], "100")
+        self.assertTrue(any("sign" in msg for msg in notes))
+        csv_out, _ = file_bytes(output_grid([fields], "Marex"), "Marex")
+        self.assertEqual(read_input(csv_out, "out.csv"), ("Marex", [fields]))
+
+    def test_row_and_column_inputs_retain_every_trade(self):
+        for raw in [b"Currency,Size,Assets\nUSD,10,SPX\nEUR,20,SX5E",
+                    b",First,Second\rCurrency,USD,EUR\rSize,10,20\rAssets,SPX,SX5E"]:
+            kind, rows = read_input(raw, "source.csv")
+            self.assertEqual(kind, "Pricer")
+            self.assertEqual([r["Size"] for r in rows], ["10", "20"])
+        with self.assertRaisesRegex(ValueError, "more values"):
+            read_input(b"Size,Assets\n10,SPX,SX5E", "bad.csv")
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            read_input(b"Size,Assets,Size\n10,SPX,20", "bad.csv")
+
+    def test_separate_schedule_anchor_final_autocall_and_explicit_swap_dates(self):
+        r = self.build(**{"Strike Date": "2027-01-04", "Issue Date": "2027-01-14",
+                          "Schedule start date": "2027-01-14", "Autocall at maturity (Yes/No)": "Yes",
+                          "Swap Pay Dates": "22-Jul-27, 24-Jan-28", "Swap payment frequency (m)": "",
+                          "Payment lag (business days)": "", "Reoffer / Upfront (%)": "-1.25"})
+        validate_js(r)
+        self.assertEqual(r["Bid"], "-1.25%")
+        self.assertEqual(r["Reference Date"], "04-Jan-27")
+        self.assertEqual(r["Maturity Date"], "14-Jan-28")
+        self.assertEqual(r["KO Dates"], "14-Jul-27, 14-Oct-27, 14-Jan-28")
+        self.assertEqual(r["KO Barrier"], "100%, 98%, 96%")
+        self.assertEqual(r["Swap Pay Dates"], "22-Jul-27, 24-Jan-28")
+        fields, notes = pricer_to_marex(r, "Basis points")
+        self.assertEqual(fields["Tenor (m)"], "12")
+        self.assertEqual(fields["First Observation in (m)"], "6")
+        self.assertTrue(any("issue-date roll" in n for n in notes))
+
+        r["Issue Date"] = "05-Jan-27"
+        fields, notes = pricer_to_marex(r, "Basis points")
+        self.assertEqual(fields["Tenor (m)"], "")
+        self.assertFalse(any("issue-date roll" in n for n in notes))
+
+    def test_shift_heading_read_compatibility_and_literal_csv_round_trip(self):
+        source = self.build()
+        for spelling in ("Swap Observation Shift", "Swap Observations Shift"):
+            with self.subTest(spelling=spelling):
+                original = source.copy()
+                original[spelling] = original.pop("Swap Observation Shift")
+                fields, notes = pricer_to_js(original, "Basis points")
+                self.assertFalse(notes)
+                validate_js(fields)
+                self.assertEqual(fields, source)
+                csv_out, _ = file_bytes(output_grid([fields], "Jane Street"), "Jane Street")
+                self.assertIn(b"Swap Observation Shift,With", csv_out)
+                self.assertEqual(read_input(csv_out, "out.csv")[1], [source])
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            pricer_to_js({**source, "Swap Observations Shift": "Without"}, "Basis points")
+
+    def test_live_preview_and_existing_csv_import(self):
+        at = AppTest.from_file("app.py", default_timeout=25)
+        at.query_params.update({"tool": "converter", "example": "1"})
+        at.run()
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.get("download_button")), 2)
+        routes = next(r for r in at.radio if r.label == "Conversion")
+        self.assertEqual(routes.options, ["Pricer to Hedge Fund format", "Pricer to Marex format"])
+        routes.set_value("Pricer to Marex format")
+        at.run()
+        from pathlib import Path
+        sample = Path(__file__).with_name("synthetic_multi_trade.csv")
+        at.file_uploader[0].upload(sample.name, sample.read_bytes(), "text/csv").run()
+        self.assertFalse(at.exception)
+        self.assertTrue(any("2 trade" in c.value for c in at.caption))
+        at.checkbox[0].check().run()
+        self.assertEqual(len(at.get("download_button")), 2)
+
+    def test_annual_coupon_form_reprices_schedule_and_keeps_terms_across_routes(self):
+        at = AppTest.from_file("app.py", default_timeout=30)
+        at.query_params.update({"tool": "pricer", "example": "1"})
+        at.run()
+        def select(label):
+            return next(w for w in at.selectbox if w.label == label)
+        def number(label):
+            return next(w for w in at.number_input if w.label == label)
+        def hedge_fields():
+            return dict(at.dataframe[-1].value.values.tolist())
+
+        number("Coupon per annum (%)").set_value(10.0).run()
+        self.assertEqual(hedge_fields()["Coupons per observation"], "2.5%")
+        select("Observation frequency").set_value("Semi Annually").run()
+        fields = hedge_fields()
+        self.assertEqual(fields["Coupons per observation"], "5%")
+        self.assertEqual(len(fields["Coupon Dates"].split(",")), 2)
+        self.assertEqual(len(at.get("data_editor")), 0)
+        next(r for r in at.radio if r.label == "Conversion").set_value("Pricer to Marex format").run()
+        marex = at.dataframe[-1].value.iloc[0]
+        self.assertEqual(marex["Coupon p.a. (%)"], "10")
+        self.assertEqual(marex["Frequency"], "Semi Annually")
+        self.assertEqual(len(at.get("data_editor")), 0)
+        next(r for r in at.radio if r.label == "Conversion").set_value("Pricer to Hedge Fund format").run()
+        self.assertEqual(hedge_fields(), fields)
+        select("Coupon type").select("None").run()
+        self.assertFalse(any(n.label == "Coupon per annum (%)" for n in at.number_input))
+        self.assertEqual(hedge_fields()["Coupon Dates"], "")
+
+    def test_swap_payment_frequency_follows_observations_until_overridden(self):
+        at = AppTest.from_file("app.py", default_timeout=30)
+        at.query_params.update({"tool": "pricer", "example": "1"})
+        at.run()
+
+        def payments():
+            self.assertFalse(at.exception)
+            return dict(at.dataframe[-1].value.values.tolist())["Swap Pay Dates"].split(", ")
+
+        self.assertEqual(len(payments()), 4)
+        next(w for w in at.selectbox if w.label == "Observation frequency").select("Semi Annually").run()
+        self.assertEqual(payments(), ["13-Jul-27", "13-Jan-28"])
+        next(w for w in at.checkbox if w.label == "Override swap payment frequency").check().run()
+        next(w for w in at.number_input if w.label == "Swap payment frequency (months)").set_value(3).run()
+        self.assertEqual(len(payments()), 4)
+        next(w for w in at.selectbox if w.label == "Observation frequency").select("Monthly").run()
+        self.assertEqual(len(payments()), 4)
+        next(w for w in at.checkbox if w.label == "Override swap payment frequency").uncheck().run()
+        self.assertEqual(len(payments()), 12)
+
+    def test_imported_annual_rate_uses_frequency_and_preserves_explicit_amounts(self):
+        raw = self.build()
+        raw["Annual coupon"] = "0.5%"
+        raw["Coupons per observation"] = ""
+        fields, _ = pricer_to_js(raw, "Basis points")
+        self.assertEqual(fields["Coupons per observation"], "0.125%")
+        raw["Coupons per observation"] = "1%, 2%, 3%, 4%"
+        fields, _ = pricer_to_js(raw, "Basis points")
+        self.assertEqual(fields["Coupons per observation"], raw["Coupons per observation"])
+
+    def test_old_workspace_link_opens_pricer_and_marex_inputs_are_rejected(self):
+        at = AppTest.from_file("app.py", default_timeout=25)
+        at.query_params.update({"tool": "marex", "example": "1"})
+        at.run()
+        self.assertFalse(at.exception)
+        self.assertEqual(at.title[0].value, "Pricer")
+        workspace = next(r for r in at.radio if r.label == "Workspace")
+        self.assertEqual(workspace.options, ["Trade email", "Pricer"])
+        cols = list(example_trade())
+        marex, _ = file_bytes([cols, [example_trade()[k] for k in cols]], "Marex")
+        at.file_uploader[0].upload("marex.csv", marex).run()
+        self.assertIn("Upload the original pricer file", at.warning[0].value)
+        self.assertFalse(at.get("download_button"))
+
+
+if __name__ == "__main__":
+    unittest.main()
