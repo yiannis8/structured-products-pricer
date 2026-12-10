@@ -100,6 +100,9 @@ def trade_form(seed, prefix, *, pasted=False):
             if coupon == "Conditional":
                 number(b, "Coupon Trigger Level (%)", "Coupon trigger (%)", step=1.0)
                 flag(b, "Memory", "Memory coupon")
+                terms["Coupon Step Down/Up (%)"] = b.text_input(
+                    "Coupon barrier step or schedule (optional)", seed.get("Coupon Step Down/Up (%)", ""),
+                    placeholder="-5 or 100/95/90", key=f"{prefix}-cpnstep")
         if mode == "Reoffer":
             choice(st, "Direction", "Direction", ["Marex receives", "Marex pays"])
         else:
@@ -112,7 +115,9 @@ def trade_form(seed, prefix, *, pasted=False):
             number(b, "Autocall Trigger Level (%)", "Autocall trigger (%)", 100, step=1.0)
             a, b = st.columns(2)
             if a.checkbox("Step down / up", value=bool(seed.get("Autocall Step Down/Up (%)")), key=f"{prefix}-stepped"):
-                number(a, "Autocall Step Down/Up (%)", "Step per observation (percentage points)", step=0.5)
+                terms["Autocall Step Down/Up (%)"] = a.text_input(
+                    "Autocall step or level schedule", seed.get("Autocall Step Down/Up (%)", ""),
+                    placeholder="-5 or 100/95/90", key=f"{prefix}-autocall-step")
             flag(b, "Autocall at maturity (Yes/No)", "Include autocall at maturity")
 
         if "BRC" in structure:
@@ -178,7 +183,4 @@ def trade_form(seed, prefix, *, pasted=False):
         if pasted and seed.get("Capital Protected Level (%)"):
             number(a, "Capital Protected Level (%)", "Capital protected level (%)", step=1.0)
         terms["Trade name"] = st.text_input("Trade name (optional)", seed.get("Trade name", ""), key=f"{prefix}-name")
-        if coupon == "Conditional":
-            terms["Coupon Step Down/Up (%)"] = st.text_input("Coupon barrier step or schedule (optional)",
-                                                            seed.get("Coupon Step Down/Up (%)", ""), key=f"{prefix}-cpnstep")
     return project(terms, MAREX + EXTRA)

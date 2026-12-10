@@ -282,6 +282,61 @@ class ConverterTests(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertIsNone(widget(at.number_input, "Notional").value)
 
+    def test_absolute_barriers_in_copied_text_and_excel_cells(self):
+        headers = ["Structure", "Format", "Currency", "Bloomberg Ticker 1", "Bloomberg Ticker 2",
+                   "Reoffer / Upfront (%)", "Tenor (m)", "Autocall (Yes/No)", "Frequency",
+                   "Autocall Step Down/Up (%)", "Coupon Type", "Coupon Step Down/Up (%)", "Barrier Type"]
+        values = ["Autocallable & BRC", "Swap", "EUR", "SX5E", "0.25", "36", "Yes", "Annual",
+                  "100%/95%/90%", "Conditional", "85/80/75", "European"]
+        expected = parse_marex_paste("\n".join(headers + values))
+        self.assertEqual(expected["Bloomberg Ticker 2"], "")
+        self.assertEqual(expected["Reoffer / Upfront (%)"], "0.25")
+        self.assertEqual(expected["First Observation in (m)"], "12")
+        self.assertEqual(expected["Autocall at maturity (Yes/No)"], "Yes")
+        self.assertEqual(expected["Autocall Step Down/Up (%)"], "100/95/90")
+        for row in (values, values[:4] + [""] + values[4:]):
+            padded = ["\t".join(cells + [""] * (28 - len(cells))) for cells in (headers, row)]
+            self.assertEqual(parse_marex_paste("\n".join(padded)), expected)
+        with self.assertRaisesRegex(ValueError, "line up"):
+            parse_marex_paste("\n".join(headers + values).replace("0.25", "25"))
+        with self.assertRaisesRegex(ValueError, "Autocall Step"):
+            parse_marex_paste("\n".join(headers + values).replace("95%", "invalid"))
+        source = {**example_trade(), **{k: v for k, v in expected.items() if v},
+                  "Coupon Trigger Level (%)": "", "Autocall Trigger Level (%)": ""}
+        result = to_jane_street(source, "Basis points")
+        self.assertEqual(result["KO Barrier"], "100%, 95%, 90%")
+        self.assertEqual(result["Coupon Barrier"], "85%, 80%, 75%")
+        self.assertEqual(result["KO Dates"], result["Coupon Dates"])
+        with self.assertRaisesRegex(ValueError, "2 levels for 3 observations"):
+            to_jane_street({**source, "Coupon Step Down/Up (%)": "85/80"}, "Basis points")
+
+    def test_text_paste_applies_explicit_schedules_and_retains_extra_fields_in_grid(self):
+        headers, row = [line.split("\t") for line in WORKBOOK_PASTE_EXAMPLE.splitlines()]
+        headers += ["Strike Date", "Basket Type"]
+        row += ["2027-01-06", "Best-of"]
+        for field, value in {"First Observation in (m)": "3", "Tenor (m)": "12",
+                             "Autocall Step Down/Up (%)": "100/92/84/76",
+                             "Coupon Type": "Conditional", "Coupon Trigger Level (%)": "",
+                             "Coupon Step Down/Up (%)": "90/85/80/75", "Memory": "Yes"}.items():
+            row[headers.index(field)] = value
+        at = AppTest.from_file("app.py", default_timeout=30)
+        at.query_params["tool"] = "pricer"
+        at.run()
+        at.text_area(key="marex_copy_text").set_value("\n".join(headers + row))
+        for button in ("Fill from text", "Fill pricer"):
+            next(b for b in at.button if b.label == button).click().run()
+            self.assertFalse(at.error)
+            self.assertFalse(at.exception)
+            self.assertEqual(len(at.get("download_button")), 2)
+            hedge = dict(at.dataframe[-1].value.values.tolist())
+            self.assertEqual(hedge["KO Barrier"], "100%, 92%, 84%, 76%")
+            self.assertEqual(hedge["Coupon Barrier"], "90%, 85%, 80%, 75%")
+            self.assertEqual(hedge["Basket Type"], "Best-of")
+        next(r for r in at.radio if r.label == "Conversion").set_value("Pricer to Marex format").run()
+        marex = at.dataframe[-1].value.iloc[0]
+        self.assertEqual(marex["Coupon Step Down/Up (%)"], "90/85/80/75")
+        self.assertEqual(marex["Autocall Step Down/Up (%)"], "100/92/84/76")
+
     def test_workbook_heading_and_trade_fit_in_grid_paste(self):
         at = AppTest.from_file("app.py", default_timeout=30)
         at.query_params["tool"] = "pricer"

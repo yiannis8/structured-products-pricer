@@ -199,17 +199,38 @@ def business_date(value, cal, lag=0):
     return cal.advance(adjusted, lag, ql.Days).to_date() if lag else adjusted.to_date()
 
 
+def is_barrier_schedule(value):
+    return "/" in value or "," in value
+
+
+def barrier_levels(value, field):
+    try:
+        numbers = [decimal_value(part, field) for part in re.split(r"[/,]", value)]
+    except ValueError as error:
+        raise ValueError(f"{field}: enter a signed step such as -5 or a level schedule such as 100/95/90.") from error
+    if min(numbers) < 0:
+        raise ValueError(f"{field} schedule contains a negative barrier.")
+    return numbers
+
+
+def normalise_barrier_step(value, field):
+    value = value.strip().replace("\u2212", "-")
+    if value.casefold() in {"", "-", "\u2013", "\u2014", "na", "n/a", "none", "no"}:
+        return ""
+    if is_barrier_schedule(value):
+        return "/".join(plain(n) for n in barrier_levels(value, field))
+    return plain(decimal_value(value, field))
+
+
 def levels(trigger, step, count, field):
-    raw = step if "/" in step or "," in step else trigger
-    if "/" in raw or "," in raw:
-        parts = re.split(r"[/,]", raw)
-        if len(parts) != count:
-            raise ValueError(f"{field} has {len(parts)} levels for {count} observations.")
-        if raw == trigger and step:
+    step_schedule = is_barrier_schedule(step)
+    raw = step if step_schedule else trigger
+    if is_barrier_schedule(raw):
+        numbers = barrier_levels(raw, field)
+        if len(numbers) != count:
+            raise ValueError(f"{field} has {len(numbers)} levels for {count} observations.")
+        if not step_schedule and step:
             raise ValueError(f"Supply one explicit schedule or one step for {field}.")
-        numbers = [decimal_value(p, field) for p in parts]
-        if min(numbers) < 0:
-            raise ValueError(f"{field} schedule contains a negative barrier.")
         return ", ".join(plain(n) + "%" for n in numbers)
     base = decimal_value(trigger, field)
     delta = decimal_value(step or "0", field)
@@ -240,17 +261,57 @@ def yes_no(value, field):
     raise ValueError(f"Choose Yes or No for {field}.")
 
 
+def restore_missing_ticker_cells(headers, values):
+    """Recover only a missing ticker gap evidenced by the upfront, tenor and call flag."""
+    labels = [field_label(k) for k in headers]
+    gap = len(headers) - len(values)
+    anchors = [field_label(k) for k in ("Reoffer / Upfront (%)", "Tenor (m)", "Autocall (Yes/No)")]
+    if gap <= 0 or not all(k in labels for k in anchors):
+        return values
+    upfront, tenor, call = (labels.index(k) for k in anchors)
+    pos = upfront - gap
+    if (0 < pos < len(values) and upfront <= tenor < call
+            and all(k.startswith("bloomberg ticker ") for k in labels[pos:upfront])
+            and re.fullmatch(r"(?:[+-]\d+(?:\.\d+)?|\d*\.\d+)%?", values[pos])
+            and values[tenor - gap].isdigit() and values[call - gap].casefold() in ("yes", "no")
+            and (tenor >= len(values) or not values[tenor].isdigit())):
+        return values[:pos] + [""] * gap + values[pos:]
+    return values
+
+
 def parse_marex_paste(text):
     """Read an Excel clipboard range, including a headerless A:AB trade row."""
     text = text.strip("\r\n")
     if not text.strip():
         raise ValueError("Paste the structure from Excel first.")
-    if "\t" in text:
+    cells = None
+    if "\t" not in text and "\n" in text and field_label(text.splitlines()[0]) == "structure":
+        # Some email tables copy as a run of headings followed by one value per line.
+        lines = [line.strip() for line in text.splitlines()]
+        known = {field_label(k) for k in MAREX + EXTRA}
+        split = next((i for i, line in enumerate(lines) if field_label(line) not in known), len(lines))
+        headers, values = lines[:split], lines[split:]
+        values = restore_missing_ticker_cells(headers, values)
+        if len(headers) != len(values):
+            raise ValueError("The headings and values do not line up. Copy Excel cells with their empty cells included.")
+        cells = [headers, values]
+    elif "\t" in text:
         cells = list(csv.reader(io.StringIO(text, newline=""), delimiter="\t"))
         if len(cells) == 1:
             if len(cells[0]) != len(MAREX):
                 raise ValueError("For a row without headings, copy all 28 cells from A to AB, including blanks.")
-            text = "\t".join(MAREX) + "\n" + text
+            cells.insert(0, MAREX)
+        elif len(cells) == 2 and field_label(cells[0][0]) == "structure":
+            headers, values = cells
+            while headers and not headers[-1].strip():
+                headers.pop()
+            while values and not values[-1].strip():
+                values.pop()
+            cells[1] = restore_missing_ticker_cells(headers, values)
+    if cells is not None:
+        buf = io.StringIO(newline="")
+        csv.writer(buf, delimiter="\t").writerows(cells)
+        text = buf.getvalue()
     kind, records = read_input(text.encode(), "paste.tsv" if "\t" in text else "paste.csv")
     if kind != "Marex" or len(records) != 1:
         raise ValueError("Paste one Marex structure from the Autocall Converter sheet.")
@@ -292,7 +353,7 @@ def parse_marex_paste(text):
         if row[field]:
             row[field] = day(row[field], field).isoformat()
     for field in ("Coupon p.a. (%)", "Coupon Trigger Level (%)", "Autocall Trigger Level (%)",
-                  "Autocall Step Down/Up (%)", "Reoffer / Upfront (%)", "Barrier Level", "Strike Level (%)",
+                  "Reoffer / Upfront (%)", "Barrier Level", "Strike Level (%)",
                   "Downside Leverage (%)", "Capital Protected Level (%)", "Issuer / Spread"):
         value = row[field]
         if field == "Coupon p.a. (%)" and value.lower() == "solve":
@@ -304,6 +365,16 @@ def parse_marex_paste(text):
             if field == "Strike Level (%)" and n < 0:
                 raise ValueError("Put strike must be positive.")
             row[field] = plain(n)
+    for field in ("Autocall Step Down/Up (%)", "Coupon Step Down/Up (%)"):
+        row[field] = normalise_barrier_step(row[field], field)
+    schedule = row["Autocall Step Down/Up (%)"]
+    period = frequency(row["Frequency"])
+    if (is_barrier_schedule(schedule) and row["Autocall (Yes/No)"] == "Yes"
+            and int(row["Tenor (m)"] or 0) == len(schedule.split("/")) * period
+            and row["First Observation in (m)"] in ("", str(period))
+            and row["Autocall at maturity (Yes/No)"] != "No"):
+        row["First Observation in (m)"] = str(period)
+        row["Autocall at maturity (Yes/No)"] = "Yes"
     return row
 
 
