@@ -4,6 +4,7 @@ import calendar
 import csv
 import io
 import re
+from html import unescape
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -304,11 +305,44 @@ def restore_missing_ticker_cells(headers, values):
     return values
 
 
+def unpack_email_cells(text):
+    """Decode a rich-text list where each value follows an empty Markdown table.
+
+    Each extra column in a separator represents an empty source cell before
+    the following value. Blank paragraphs are only formatting in this layout.
+    """
+    lines = [unescape(line).strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 3 or not re.fullmatch(r"\|[\s|]*\|", lines[0]):
+        return text
+    cells = []
+    i = 0
+    while i < len(lines):
+        marker = lines[i]
+        if (i + 1 >= len(lines) or not re.fullmatch(r"\|[\s|]*\|", marker)
+                or not re.fullmatch(r"\|(?:\s*:?-+:?\s*\|)+", lines[i + 1])
+                or marker.count("|") != lines[i + 1].count("|")):
+            raise ValueError("The copied table has an incomplete cell separator. Copy its headings and values together.")
+        width = marker.count("|") - 1
+        i += 2
+        if i == len(lines) or re.fullmatch(r"\|[\s|]*\|", lines[i]):
+            cells.extend([""] * width)
+            continue
+        value = lines[i]
+        if value.startswith("**") and value.endswith("**"):
+            value = value[2:-2].strip()
+        cells.extend([""] * (width - 1))
+        cells.append(value)
+        i += 1
+    return "\n".join(cells)
+
+
 def marex_paste_records(text, *, workbook_row=True):
     """Resolve source headings before converting any payoff values."""
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ").replace("\u202f", " ").lstrip("\n")
     if not text.strip():
         raise ValueError("Paste the structure from Excel first.")
+    if text.lstrip().startswith("|"):
+        text = unpack_email_cells(text)
     cells = None
     known = {field_label(k) for k in PASTE_COLUMNS}
     if "\t" not in text and "\n" in text and field_label(text.splitlines()[0]) in known:

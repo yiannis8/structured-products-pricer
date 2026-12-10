@@ -62,6 +62,8 @@ WORKBOOK_PASTE_EXAMPLE = "\t".join(MAREX) + "\n" + "\t".join([
     "3", "", "", "Conditional", "Yes", "80", "", "12", "80", "125", "European", "100",
 ])
 
+CLIPBOARD_JS = Path(__file__).with_name("marex_clipboard.js").read_text(encoding="utf-8")
+
 
 def grid_text(frame):
     populated = frame.loc[frame.ne("").any(axis=1)]
@@ -82,7 +84,7 @@ def apply_source_row(record):
     st.session_state.pop("marex_paste_error", None)
 
 
-def apply_marex_table(text, *, replace_grid=False):
+def apply_marex_table(text, *, replace_grid=False, stage_only=False):
     st.session_state.pop("marex_pending", None)
     st.session_state.pop("marex_loaded_index", None)
     try:
@@ -95,8 +97,11 @@ def apply_marex_table(text, *, replace_grid=False):
         st.session_state.marex_grid_cells = [frame.columns.tolist(), *frame.values.tolist()]
         st.session_state.marex_grid_revision = st.session_state.get("marex_grid_revision", 0) + 1
         text = grid_text(pd.DataFrame(st.session_state.marex_grid_cells))
-    st.session_state.marex_applied_row = text
     st.session_state.pop("marex_paste_error", None)
+    if stage_only:
+        st.session_state.pop("marex_applied_row", None)
+        return
+    st.session_state.marex_applied_row = text
     if len(records) == 1:
         apply_source_row(records[0])
     else:
@@ -122,10 +127,14 @@ def reset_marex_table(example=False):
 def marex_table():
     st.subheader("Marex structure")
     st.caption("Paste the headings and trade rows into the first cell in any column order. For a values-only workbook row, load the workbook example and replace the second row.")
+    capture = st.components.v2.component("marex_clipboard", js=CLIPBOARD_JS)
+    pasted = capture(data=PASTE_COLUMNS, key="marex_range_paste", on_table_change=lambda: None)
+    if pasted.table:
+        apply_marex_table(pasted.table, replace_grid=True, stage_only=True)
     cells = st.session_state.get("marex_grid_cells", [[], []])
     width = max(len(PASTE_COLUMNS), max(map(len, cells)))
     columns = [get_column_letter(i + 1) for i in range(width)]
-    grid = st.data_editor(
+    grid = st.container(key="marex_paste_grid").data_editor(
         pd.DataFrame([row + [""] * (width - len(row)) for row in cells], columns=columns),
         key=f"marex-grid-{st.session_state.get('marex_grid_revision', 0)}",
         hide_index=True, width="stretch", height=180, num_rows="dynamic",
@@ -152,12 +161,12 @@ def marex_table():
         selected = st.selectbox("Trade row to load", range(len(pending)), key="marex_selected_row", format_func=row_label)
         selection_pending = selected != st.session_state.get("marex_loaded_index")
         st.button("Load selected row", on_click=apply_selected_row)
+    unapplied = bool(text or "marex_paste_seed" in st.session_state) and text != st.session_state.get("marex_applied_row")
     if error := st.session_state.get("marex_paste_error"):
         st.error(f"Table was not applied. {error}")
-    elif "marex_paste_seed" in st.session_state and text != st.session_state.get("marex_applied_row"):
+    elif unapplied:
         st.info("Select Fill pricer to apply your table edits.")
-    return bool(selection_pending or st.session_state.get("marex_paste_error")
-                or ("marex_paste_seed" in st.session_state and text != st.session_state.get("marex_applied_row")))
+    return bool(selection_pending or st.session_state.get("marex_paste_error") or unapplied)
 
 
 def render_converter():

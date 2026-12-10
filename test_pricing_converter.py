@@ -352,6 +352,28 @@ class ConverterTests(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertEqual(at.multiselect[0].value, ["SSMI", "STOXX50E", "SPX"])
 
+    def test_formatted_email_paste_preserves_embedded_blank_cells_and_zero(self):
+        headings, values = [r.split("\t") for r in WORKBOOK_PASTE_EXAMPLE.splitlines()]
+        values[headings.index("Issuer / Spread")] = "0"
+        values[headings.index("Reoffer / Upfront (%)")] = "0"
+        values[headings.index("Bloomberg Ticker 3")] = ""
+        values[headings.index("Autocall Trigger Level (%)")] = "95"
+        blocks = []
+        width = 1
+        for cell in [*(f"**{h}**" for h in headings), *values]:
+            if not cell:
+                width += 1
+                continue
+            marker = "|" + "   |" * (width - 1) + " &#x20;&#x20; |"
+            separator = "|" + " - |" * (width - 1) + " ------------ |"
+            blocks.append(f"{marker}\n{separator}\n\n{cell}")
+            width = 1
+        text = "\n\n".join(blocks)
+        expected = parse_marex_paste("\t".join(headings) + "\n" + "\t".join(values))
+        self.assertEqual(parse_marex_paste(text), expected)
+        with self.assertRaisesRegex(ValueError, "incomplete cell"):
+            parse_marex_paste(text.replace(" ------------ |", " --- | --- |", 1))
+
     def test_reordered_swap_terms_and_distinct_exercise_provisions(self):
         source = {**example_trade(), "Barrier Type": "Daily on Close", "Size": "2E+06",
                   "Status": "Success", "Reference ID": "TEST", "Stretch (bd)": "0",
